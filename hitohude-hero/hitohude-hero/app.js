@@ -1,8 +1,8 @@
 // ===== ひとふで勇者: 画面・演出・音・ネイティブ連携 =====
 // ルールは rules.js(window.HH)。ここは「見せ方」と「画面の流れ」だけを持つ。
 'use strict';
-const { GW, GH, LESSONS, CARDS, LAST_FLOOR } = HH;
-const floorLabel = f => (f > LAST_FLOOR ? '深淵 ' : '地下') + f + '階';
+const { GW, GH, LESSONS, LAST_FLOOR } = HH;
+const floorLabel = f => 'ステージ' + f;
 function floorHint(f) {
   if (f === 1) return '勇者から指でなぞろう。剣を集めて、敵にぶつかれ！';
   if (f === 2) return '岩は通れない。続けて倒すほど剣が強くなる（連撃）';
@@ -59,12 +59,12 @@ const ENEMY_INFO = {
 const TILE_INFO = {
   sword: h => '拾うと {剣} +' + h.swordPow + '。ぶつかった敵にその数だけダメージ（そのターンだけ）。',
   heart: h => '拾うと HP +' + h.heartPow + '。',
-  coin: h => '拾うと +' + HH.coinValue(S) + 'G。休憩所で、薬草や鍛冶に使える。',
+  coin: h => '拾うと +' + HH.coinValue(S) + 'G（レッスンにだけ出てくる）。',
   shield: h => '拾うと {盾} +' + h.shieldPow + '（最大' + HH.guardMax(h) + '）。敵の攻撃を先に受け止める。',
-  stairs: h => 'なぞると次の階へ。階段が出たあとは、剣やハートなどのアイテムは補充されない（倒した敵のマスには落ちる）。敵は少しずつ強くなる。',
+  stairs: h => 'なぞるとステージクリア。階段が出たあとは、敵が少しずつ強くなる。道が開いていれば、画面下の「階段へ」で自動で進める。',
   ash: h => '炎で焼けた剣。拾っても何も起きないが、通り道にはなる。',
   rock: h => '通れない。岩と岩のななめのすき間もすり抜けられない。バクダンの爆発で壊せる。',
-  floor: h => '何もないマス。階段が出たあとは、アイテムのかわりにこのマスが補充される（倒した敵のマスにはアイテムが落ちる）。通り道にはなる。',
+  floor: h => '何もないマス。通り道にはなる。',
 };
 
 // ---------------------------------------------------------------------
@@ -78,8 +78,15 @@ const store = {
 function loadMeta() {
   let m = null;
   try { m = JSON.parse(store.get('hh-meta', 'null')); } catch (e) { }
-  m = Object.assign({ best: 0, clears: 0, runs: 0, lessons: [], seen: [], rewardAd: null, reviewAsked: false, tutDone: false }, m || {});
-  delete m.stars; delete m.bestTurns; // ステージ制だったころの記録は使わない
+  m = Object.assign({ runs: 0, clearN: 0, sinceAd: 0, lastInterAt: 0, lessons: [], seen: [], rewardAd: null, reviewAsked: false, tutDone: false }, m || {});
+  // ステージの記録: prog[難しさ][ステージ番号] = { stars: いちばん多く取った星, best: いちばん少ないターン数 }
+  if (!m.prog || typeof m.prog !== 'object') m.prog = {};
+  for (const d of ['normal', 'hard']) if (!m.prog[d] || typeof m.prog[d] !== 'object') m.prog[d] = {};
+  // エンドレス(ステージ101〜): endless = 到達したステージ(クリアしたか、負けて先へ進んだところ。難しさごと。0 = まだ) / endlessWins = クリアした回数
+  if (!m.endless || typeof m.endless !== 'object') m.endless = {};
+  if (!m.endlessWins || typeof m.endlessWins !== 'object') m.endlessWins = {};
+  for (const d of ['normal', 'hard']) { m.endless[d] = Math.max(0, m.endless[d] | 0); m.endlessWins[d] = Math.max(0, m.endlessWins[d] | 0); }
+  for (const k of ['best', 'clears', 'hardOpen', 'bestHard', 'clearsHard', 'stars', 'bestTurns']) delete m[k]; // 冒険モードのころの記録は使わない
   m.lessons = (m.lessons || []).filter(id => HH.LESSONS.some(l => l.id === id));
   return m;
 }
@@ -137,24 +144,11 @@ function requestAd(context) {
   }
   post('rewardAd', { action: 'show', context });
 }
-// 広告を閉じたあと、音が戻ったかを調べて表示する(開発者用)。音の時計が進んでいるか・BGM が鳴っているかを見る
-function adAudioReport() {
-  const want = wantedTrack(), wantOn = cfg.bgm > 0 && !!want;
-  const t0 = AC ? AC.currentTime : 0;
-  setTimeout(() => {
-    const st = AC ? AC.state : 'なし', moving = AC && AC.currentTime - t0 > 0.2;
-    const bgm = fileBgm.src ? fileBgm.cur : music.cur;
-    const ok = st === 'running' && moving && (!wantOn || !!bgm);
-    toast((ok ? '✓ 音は戻っています' : '✕ 音が止まっています') + '（' + st + (moving ? '' : '・時計停止') + ' / BGM ' + (bgm || (wantOn ? 'なし' : 'OFF')) + '）', 5000);
-  }, 500);
-}
 window.__onRewardAdResult__ = (context, result) => {
   wakeAudio(); // 広告のあとに音が止まったままにならないように
-  if (devAds()) setTimeout(adAudioReport, 1200);
   if (ad.pending !== context) return; // 別の画面へ移ったあとに届いた結果は使わない
   ad.pending = null; ad.askedAt = 0;
   const r = result === true ? 'rewarded' : result === false ? 'unavailable' : String(result || 'unavailable');
-  if (context === 'test') { refresh(); return; } // 設定の「広告のあとの音を確認」: 報酬はなし
   track('reward_ad_result', { context, result: r });
   if (r !== 'rewarded') { ad.fail = r; refresh(); return; }
   lastRewardAt = Date.now(); // 直後に区切りの広告を重ねない
@@ -166,43 +160,41 @@ window.__onRewardAdResult__ = (context, result) => {
       sfx.level(); buzz('success'); fx.flash = { c: '255,226,122', a: 0.45 };
       banner('復活！', 'HP全回復'); fx.hint = ''; infoDirty = true;
     } else refresh();
-  } else if (context === 'blessing') {
-    if (HH.grantExtraPick(S)) { saveRun(); sfx.level(); toast('祝福を2つ選べるようになった'); }
-    refresh();
   }
 };
 setInterval(() => { // ネイティブから結果が返らないまま固まったときの保険
   if (ad.pending && Date.now() - ad.askedAt > AD_WATCHDOG_MS) { ad.pending = null; ad.fail = 'timeout'; refresh(); }
 }, 5000);
-// ---- 5階ごとの区切りの広告(インタースティシャル) ----
-// 5・10・15…階を突破して次の階へ進むときに出す。リワード広告を見た直後(3分以内)は出さない。
-// ネイティブが出せなかったら(読み込めていない等)、待たずにすぐ進む。
-const INTER_EVERY = 5, INTER_AFTER_REWARD_MS = 180000, INTER_WATCHDOG_MS = 90000;
+// ---- 区切りの広告(インタースティシャル)の基準 ----
+// ・前回の区切りの広告から、ステージを5回クリアしたら出す(ステージ番号には結び付けない。やり直しのクリアも数える)。
+//   出すのは、クリア画面から次へ進むとき(次のステージへ / もう一度 / ステージ選択)。数えた回数はアプリを閉じても残る(meta.sinceAd)
+// ・出さないとき: レビューのお願いを出したクリア(次のクリアに持ち越す) / 復活の広告を見てから3分以内 / 前の区切りの広告から3分以内 / レッスン
+// ・ネイティブが出せなかったら(読み込めていない等)、待たずにすぐ進み、回数は数え直さない(次のクリアでまた出す)
+// リワード広告(復活)は、プレイヤーが自分で選んだときだけ。1日5回まで・1回の挑戦で1度まで。
+const INTER_EVERY = 5, INTER_AFTER_REWARD_MS = 180000, INTER_MIN_GAP_MS = 180000, INTER_WATCHDOG_MS = 90000;
 let lastRewardAt = 0, interDone = null;
 function interstitialSupported() { return FAKE_ADS || !!(NATIVE && NATIVE.interstitial); }
-function maybeInterstitial(clearedFloor, then) {
-  const due = S.mode === 'stage' && clearedFloor % INTER_EVERY === 0 && interstitialSupported() && Date.now() - lastRewardAt > INTER_AFTER_REWARD_MS;
-  if (!due) { then(); return; }
+function interstitialDue() {
+  const now = Date.now();
+  return (meta.sinceAd || 0) >= INTER_EVERY && interstitialSupported() && now - lastRewardAt > INTER_AFTER_REWARD_MS && now - (meta.lastInterAt || 0) > INTER_MIN_GAP_MS;
+}
+function maybeInterstitial(then) {
+  if (!interstitialDue()) { then(); return; }
+  const clearN = meta.sinceAd || 0;
   busy = true; fx.fade = 1; // 広告のあいだは盤面を暗くして触れないように
   let finished = false;
   const go = shown => {
     if (finished) return; finished = true; interDone = null; busy = false;
-    track('interstitial_result', { floor: clearedFloor, shown: !!shown });
-    if (shown) wakeAudio();
+    track('interstitial_result', { clears: clearN, shown: !!shown });
+    if (shown) { wakeAudio(); meta.sinceAd = 0; meta.lastInterAt = Date.now(); saveMeta(); } // 出せたら数え直す
     then();
   };
   interDone = go;
   setTimeout(() => go(false), INTER_WATCHDOG_MS); // ネイティブから返事がないときの保険
-  if (FAKE_ADS) { if (AC) AC.suspend().catch(() => { }); toast('（ここで5階ごとの広告）', 1500); setTimeout(() => go(true), 1500); return; }
-  post('interstitial', { floor: clearedFloor });
+  if (FAKE_ADS) { if (AC) AC.suspend().catch(() => { }); toast('（ここで区切りの広告）', 1500); setTimeout(() => go(true), 1500); return; }
+  post('interstitial', { floor: S.floor, clears: clearN });
 }
 window.__onInterstitialDone__ = shown => { if (interDone) interDone(shown); };
-// 休憩所から次の階へ
-function goNextFloor() {
-  const cleared = S.floor;
-  HH.nextFloor(S); ad.fail = null; saveRun(); closeOverlay();
-  maybeInterstitial(cleared, enterFloor);
-}
 function adFailNote() {
   if (!ad.fail || ad.pending) return '';
   const t = ad.fail === 'dismissed' ? '報酬を受け取るには、広告を最後まで視聴してください。'
@@ -283,7 +275,7 @@ function noise(d, v = 0.12, fq = 1400, o = {}) {
 const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28, 31];
 const note = n => 392 * Math.pow(2, SCALE[Math.min(n, SCALE.length - 1)] / 12);
 const sfx = {
-  tick: n => tone(note(n) / 2, 0.05, { type: 'triangle', v: 0.05 }),
+  tick: n => { tone(note(n) / 2, 0.06, { type: 'triangle', v: 0.11 }); tone(note(n), 0.04, { type: 'triangle', v: 0.05 }); }, // なぞる音(小さなスピーカーでも聞こえるよう上の音も重ねる)
   pick: n => tone(note(n), 0.09, { type: 'square', v: 0.04 }),
   coin: n => { tone(note(n) * 2, 0.06, { v: 0.03 }); tone(note(n) * 3, 0.1, { v: 0.03, at: 0.05 }); },
   heal: () => { tone(523, 0.1, { type: 'sine', v: 0.08 }); tone(784, 0.16, { type: 'sine', v: 0.08, at: 0.07 }); },
@@ -487,7 +479,7 @@ async function animate(ev) {
       ev.e._shake = { until: now + hs + 90, mag: 4 + Math.min(7, ev.dmg * 0.5) };
       fx.shake = Math.max(fx.shake, 2 + Math.min(8, ev.dmg * 0.4));
       floatText(x + (Math.random() * 10 - 5), y - s * 0.3, '-' + ev.dmg, '#fff', 20 + Math.min(10, ev.dmg * 0.5), -1.3);
-      if (ev.capped) floatText(x, y - s * 0.7, 'このターンはここまで', '#ffd0a0', 13, -0.6);
+      if (ev.capped) floatText(x, y - s * 0.7, 'ガード！', '#ffd0a0', 15, -0.6); // ボスは1ターンに最大HPの4割まで(残りは防がれる)
       await sleep(hs); // ヒットストップ
       if (!ev.blast) { tween(fx.off, 'x', 0, 70); tween(fx.off, 'y', 0, 70); if (!ev.kill) await sleep(90); }
       break;
@@ -521,13 +513,6 @@ async function animate(ev) {
       sfx.boom(); buzz('heavy'); fx.flash = { c: '255,220,160', a: 0.45 }; fx.shake = 13;
       hitMark(x, y, s * 1.5, '#ffb347'); burst(x, y, '#ff9a3c', 26, 7, 6); burst(x, y, '#3a3030', 14, 4, 7);
       await sleep(110); break;
-    }
-    case 'levelup': {
-      const [x, y] = C(h.x, h.y);
-      sfx.level(); buzz('success'); fx.flash = { c: '255,226,122', a: 0.35 };
-      for (let i = 0; i < 22; i++) { const a = i / 22 * 6.283; fx.parts.push({ x, y, vx: Math.cos(a) * 4, vy: Math.sin(a) * 4, g: 0, life: 1, d: 0.03, color: '#ffe27a', size: 5 }); }
-      floatText(x, y - s * 0.6, 'LEVEL UP!', '#ffe27a', 24, -0.5); banner('レベル ' + h.lv, ev.big ? 'HP全回復・{剣}+1・剣と盾のマス+1' : 'HP全回復・{剣}+1');
-      await sleep(320); break;
     }
     case 'zanshin': floatText((h.x + 0.5) * s, (h.y + 0.2) * s, '{盾}+' + ev.val, '#8fdcff', 14); break;
     case 'clang': { const [x, y] = C(ev.x, ev.y); sfx.block(); floatText(x, y - 10, ev.ghost ? 'すり抜けた' : 'はじかれた', '#ccc', 15); await sleep(160); break; }
@@ -578,13 +563,17 @@ function afterTurn() {
     fx.hint = S.stairs ? '光る階段までなぞると、レッスンクリア！' : L.hints ? L.hints[Math.min(S.turn, L.hints.length - 1)] : ''; infoDirty = true;
     return;
   }
+  if (S.phase === 'clear') {
+    clearRun(); clearInfo = recordClear(); sfx.win();
+    if (HH.isBossFloor(S.floor) && !meta.reviewAsked && clearInfo.first) { // はじめてボスを倒したとき、レビューをお願いする(このクリアでは広告を出さない)
+      meta.reviewAsked = true; clearInfo.review = true; saveMeta(); setTimeout(() => post('requestReview', {}), 1500);
+    }
+    show(showStageClear); return;
+  }
   saveRun();
-  if (S.phase === 'rest' || S.phase === 'win') {
-    track('floor_clear', { floor: S.floor });
-    show(S.phase === 'win' ? showWin : showRest);
-  } else if (S.phase === 'dead') {
-    track('death', { floor: S.floor, enemyId: S.killedBy || '', boss: HH.isBossFloor(S.floor) });
-    recordBest(); show(showDead);
+  if (S.phase === 'dead') {
+    track('death', { stage: S.floor, diff: S.diff, turn: S.turn, enemyId: S.killedBy || '', boss: HH.isBossFloor(S.floor) });
+    show(showDead);
   } else { if (!S.stairs) fx.hint = ''; infoDirty = true; checkNewEnemies(); }
 }
 
@@ -874,6 +863,8 @@ function drawTile(t, x, y, th) {
 
 function drawHero() {
   const h = S.hero, u = s / 64, bob = Math.sin(now / 300) * 1.5;
+  // 保険: 動いていないのに絵の位置と本当の勇者がずれていたら、本当の位置に戻す(ずれたままだと、見えている勇者からなぞれない)
+  if (!busy && (fx.hv.x !== h.x || fx.hv.y !== h.y) && !tweens.some(w => w.obj === fx.hv)) { fx.hv.x = h.x; fx.hv.y = h.y; }
   const cx = (fx.hv.x + 0.5 + fx.off.x) * s, cy = (fx.hv.y + 0.5 + fx.off.y) * s;
   ctx.save(); ctx.translate(cx, cy); ctx.scale(u, u);
   if (!busy && !dragging && S.phase === 'play') { const p = (now / 900) % 1; ctx.strokeStyle = 'rgba(255,226,122,' + (0.7 * (1 - p)) + ')'; ctx.lineWidth = 3; circ(0, 0, 20 + p * 14); ctx.stroke(); }
@@ -930,7 +921,7 @@ function drawTut() {
   ctx.strokeStyle = 'rgba(255,226,122,.9)'; ctx.lineWidth = 3; circ(x, y, s * 0.24); ctx.stroke();
 }
 
-function theme() { return S.mode === 'lesson' ? LESSON_THEME : THEMES[HH.chapterOf(S.floor) % THEMES.length]; }
+function theme() { return S.mode === 'lesson' ? LESSON_THEME : THEMES[(HH.isEndless(S.floor) ? Math.floor((S.floor - 1) / HH.CH_LEN) : HH.chapterOf(S.floor)) % THEMES.length]; } // エンドレスは10ステージごとに景色をめぐらせる
 // 描画ループ。1フレームで例外が起きても、次のフレームは必ず予約する(画面が固まらないように)。
 function frame(t) {
   requestAnimationFrame(frame);
@@ -1021,20 +1012,22 @@ function hud() {
   let left = '';
   if (!lesson) left = HH.isBossFloor(S.floor) ? (S.bossDead ? '階段へ' : 'ボスを倒せ') : (S.stairs ? '階段へ' : 'あと' + Math.max(0, S.quota - S.kills) + '体');
   else if (S.limit) left = '残り' + Math.max(0, S.limit - S.turn) + 'ターン';
-  const sig = [S.mode, S.lessonId, S.floor, left, h.hp, h.maxhp, h.guard, h.lv, h.exp, h.next, h.atk, h.gold, h.swordPow, screen, lesson ? goalText() : ''].join('|');
+  const sn = lesson ? null : starNow();
+  const sig = [S.mode, S.diff, S.lessonId, S.floor, left, h.hp, h.maxhp, h.guard, S.turn, sn && sn.n, h.atk, h.swordPow, screen, lesson ? goalText() : ''].join('|');
   if (sig !== hudSig) {
     hudSig = sig;
-    $('floorName').textContent = lesson ? 'レッスン' + (lessonIndex(S.lessonId) + 1) + '　' + S.lesson.title : floorLabel(S.floor) + '　' + HH.chapterInfo(S.floor).name;
+    $('floorName').textContent = lesson ? 'レッスン' + (lessonIndex(S.lessonId) + 1) + '　' + S.lesson.title : floorLabel(S.floor) + '　' + HH.chapterInfo(S.floor).name + (isHard(S) ? '（むずかしい）' : '');
     $('quota').textContent = left; $('quota').hidden = !left;
     $('quota').className = /階段/.test(left) ? 'go' : lesson && S.limit && S.limit - S.turn <= 1 ? 'warn' : '';
     $('hpFill').style.width = (h.hp / h.maxhp * 100) + '%'; $('hpFill').className = h.hp <= h.maxhp * 0.3 ? 'low' : '';
     $('hpTxt').textContent = 'HP ' + h.hp + ' / ' + h.maxhp;
     $('guard').innerHTML = ic('shield') + '<span>' + h.guard + '</span>'; $('guard').className = h.guard ? 'on' : '';
-    $('lv').textContent = lesson ? '' : 'Lv' + h.lv; $('lv').hidden = lesson;
-    $('expBar').hidden = lesson; $('gold').hidden = lesson;
-    $('expFill').style.width = (h.exp / h.next * 100) + '%'; $('expTxt').textContent = '次のLvまで ' + (h.next - h.exp);
+    // ステージ: 経験値のかわりに、いまのターン数と取れる星(あと何ターンで星が減るか)
+    $('lv').textContent = lesson ? '' : S.turn + 'ターン'; $('lv').hidden = lesson;
+    $('expBar').hidden = true; $('gold').hidden = lesson;
     $('atk').innerHTML = ic('sword') + '<span>' + h.atk + (h.swordPow > 1 ? '<small style="opacity:.7">（' + ic('sword') + '+' + h.swordPow + '）</small>' : '') + '</span>';
-    $('gold').innerHTML = ic('coin') + '<span>' + h.gold + '</span>';
+    if (!lesson) $('gold').innerHTML = sn ? '<span class="starnow s' + sn.n + '">' + starStr(sn.n) + (sn.left ? '<small> あと' + sn.left + 'ターン</small>' : '') + '</span>'
+      : '<span class="starnow s1"><small>到達 </small>' + floorLabel(Math.max(LAST_FLOOR, meta.endless[S.diff === 'hard' ? 'hard' : 'normal'] || 0)) + '</span>';
     if (lesson) $('goalTxt').innerHTML = fmt('目標：' + goalText());
     document.body.style.background = theme().bg;
   }
@@ -1044,11 +1037,12 @@ function hud() {
     if (!lesson && S.floor <= LAST_FLOOR) { // 今の章の10階ぶん(最後がボス)
       const c = HH.chapterOf(S.floor), f0 = c * HH.CH_LEN + 1;
       o = '<b class="ch">第' + (c + 1) + '章</b>';
-      for (let f = f0; f < f0 + HH.CH_LEN; f++) o += '<i class="' + (f < S.floor ? 'done' : f === S.floor ? 'cur' : '') + (HH.isBossFloor(f) ? ' boss' : '') + '"></i>';
-    } else if (!lesson) o = '<span>深淵 ' + S.floor + '階　どこまで行ける？</span>';
+      for (let f = f0; f < f0 + HH.CH_LEN; f++) o += '<i class="' + (f === S.floor ? 'cur' : HH.cleared(prog(S.diff), f) ? 'done' : '') + (HH.isBossFloor(f) ? ' boss' : '') + '"></i>';
+    } else if (!lesson) o = '<b class="ch">果てなき深淵</b><span>盤面は挑戦のたびに変わる</span>';
     $('depth').innerHTML = o; $('depth').hidden = lesson; $('goal').hidden = !lesson;
   }
   if (infoDirty) { infoDirty = false; $('info').innerHTML = fmt(infoHtml()); }
+  updateStairsBtn();
 }
 function infoHtml() {
   if (busy && fx.pool != null) return '<b class="pw big">{剣} ' + fx.pool + (fx.mul > 1 ? '<small class="mul">連撃 ×' + fx.mul + '</small>' : '') + '</b>';
@@ -1060,22 +1054,68 @@ function infoHtml() {
     const used = R.kills || (R.bump && R.bump.dmg);
     const o = ['<b class="pw">{剣} ' + (used ? R.total + '<small style="opacity:.75"> 残り' + R.eff + '</small>' : R.eff) + (R.mul > 1 ? '<small class="mul">×' + R.mul + '</small>' : '') + '</b>'];
     if (R.kills) o.push('<b class="kl">' + R.kills + '体たおす' + (R.kills > 1 ? '（' + R.kills + '連撃）' : '') + '</b>');
-    if (R.bump && R.bump.dmg) o.push('<b class="kl">' + R.bump.dmg + 'ダメージ' + (R.bump.capped ? '（上限）' : '') + '</b>');
+    if (R.bump && R.bump.dmg) o.push('<b class="kl">' + R.bump.dmg + 'ダメージ' + (R.bump.capped ? '（ガード）' : '') + '</b>');
     if (R.heal) o.push('<span class="hl">HP+' + R.heal + '</span>');
     if (R.guardGain) o.push('<span class="gu">{盾}+' + R.guardGain + '</span>');
     if (S.rules.enemyAct && R.incoming) o.push('<b class="' + (R.taken ? 'bad' : 'ok') + '">' + (R.taken ? '被ダメージ ' + R.taken : '{盾}で防げる') + '</b>');
     if (R.cleared) o.push('<b class="ok">クリア！</b>');
     if (R.gold) o.push('<span class="gd">+' + R.gold + 'G</span>');
-    if (R.stairs) o.push('<b class="ok">次の階へ</b>');
+    if (R.stairs) o.push('<b class="ok">クリア！</b>');
     if (dragWarn) o.push('<span class="warn">' + dragWarn + '</span>');
     else if (S.rules.maxLen) o.push('<span class="sub">あと' + (S.rules.maxLen - path.length) + 'マス</span>');
     else if (S.mode === 'lesson') o.push('<span class="sub">指をはなすと実行 ・ 戻ると取り消し</span>');
     return o.join('');
   }
   const R = HH.sim(S, []);
-  if (S.mode === 'stage' && !HH.hasMove(S)) return '<span class="warn">どこにも進めない。勇者をタップすると力をためる（となりの岩も砕ける・1ターン進む）</span>';
+  if (!HH.hasMove(S)) return '<span class="warn">どこにも進めない。勇者をタップすると力をためる（となりの岩も砕ける・1ターン進む）</span>';
   return '<span class="hint">' + (fx.hint || '') + '</span>' + (R.incoming ? '<b class="' + (R.taken ? 'bad' : 'ok') + '">次の被ダメージ ' + R.taken + '</b>' : '');
 }
+
+// ---------- 「階段へ」ボタン: 敵と岩を通らずに階段まで行ける道があれば、押すとその道をなぞって進む ----------
+// 道は一番短いもの(なぞりの決まり: 8方向・同じマスは2回通れない・岩と岩のななめのすき間は通れない)。敵がいるマスは通らない
+function stairsPath() {
+  if (!S || S.phase !== 'play' || !S.stairs || !S.rules.stairs) return null;
+  let goal = null; eachCell((x, y) => { const t = S.grid[y][x]; if (t && t.k === 'stairs') goal = x + ',' + y; });
+  if (!goal) return null;
+  const h = S.hero, from = { [h.x + ',' + h.y]: null }, q = [[h.x, h.y]];
+  while (q.length) {
+    const [x, y] = q.shift();
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy, k = nx + ',' + ny;
+      if ((!dx && !dy) || nx < 0 || ny < 0 || nx >= GW || ny >= GH || k in from) continue;
+      const t = S.grid[ny][nx];
+      if (t && (t.k === 'enemy' || t.k === 'rock')) continue;
+      if (!t && !S.rules.walkEmpty) continue;
+      if (HH.gapBlocked(S, x, y, nx, ny)) continue;
+      from[k] = x + ',' + y;
+      if (k === goal) { // 道を組み立てて、なぞりの決まりどおりに通れるかを最後に確かめる
+        const p = []; for (let c = k; c && c !== h.x + ',' + h.y; c = from[c]) p.unshift(c.split(',').map(Number));
+        for (let i = 0; i < p.length; i++) if (!HH.canAdd(S, p.slice(0, i), p[i][0], p[i][1])) return null;
+        return p;
+      }
+      if (!t || t.k !== 'stairs') q.push([nx, ny]);
+    }
+  }
+  return null;
+}
+let stairsSig = '', stairsWay = null;
+function updateStairsBtn() {
+  const b = $('stairsBtn'); if (!b) return;
+  const show = !!S && screen === 'game' && S.phase === 'play' && S.stairs && !busy && !dragging && !overlayOpen;
+  // 盤面の中身が変わったら作り直す(ターンが進まなくても、広告の復活などで盤面が変わることがある)
+  let board = ''; if (show) eachCell((x, y) => { const t = S.grid[y][x]; board += t ? t.k.charAt(0) + (t.k === 'enemy' ? t.hp : '') : '.'; });
+  const sig = show ? [S.floor, S.turn, S.hero.x, S.hero.y, board].join('|') : 'off';
+  if (sig === stairsSig) return;
+  stairsSig = sig; b.hidden = !show; if (!show) { stairsWay = null; return; }
+  stairsWay = stairsPath();
+  b.disabled = !stairsWay;
+  b.innerHTML = '階段へ' + (stairsWay ? '' : '<small>道がふさがっている</small>');
+}
+$('stairsBtn').addEventListener('click', () => {
+  ac(); if (busy || dragging || overlayOpen || screen !== 'game' || !stairsWay) return;
+  const p = stairsWay; stairsWay = null; stairsSig = ''; sfx.ui(); $('stairsBtn').hidden = true;
+  playTurn(p);
+});
 
 // ---------- 長押し・タップでの説明 ----------
 let tipArm = false; // ポップアップを出した指とは別の、あらためてのタップで閉じる
@@ -1205,29 +1245,60 @@ function resumeGame() {
   closeOverlay();
   if (screen !== 'game') { show(showTitle); return; }
   const p = S.phase;
-  if (p === 'rest') show(showRest); else if (p === 'win') show(showWin); else if (p === 'dead') show(showDead);
-  else if (p === 'clear') show(showLessonClear); else if (p === 'fail') show(showLessonFail);
+  if (p === 'dead') show(showDead);
+  else if (p === 'clear') show(S.mode === 'stage' ? showStageClear : showLessonClear); else if (p === 'fail') show(showLessonFail);
   else if (enemyQueue.length) show(showEnemyCard);
 }
 
-function statLine() {
-  return '<p class="rec">倒した敵 ' + S.stats.kills + '体　最大 ' + S.stats.bestCombo + '連撃　' + S.stats.turns + 'ターン</p>';
+const isHard = st => !!st && st.diff === 'hard';
+// ---- ステージの記録・星 ----
+const prog = d => meta.prog[d === 'hard' ? 'hard' : 'normal'];
+const hardOpen = () => HH.cleared(prog('normal'), LAST_FLOOR); // 「むずかしい」は「ふつう」のステージ100(魔竜)をクリアすると選べる
+// エンドレス(果てなき深淵): その難しさのステージ100をクリアすると開く。挑めるのは「到達したステージの次」まで。
+// 負けても次のステージへ進める(ステージ番号は戻らない)
+const endlessOpen = d => HH.cleared(prog(d), LAST_FLOOR);
+const endlessNext = d => Math.max(LAST_FLOOR, meta.endless[d === 'hard' ? 'hard' : 'normal'] || 0) + 1;
+const canPlay = (no, d) => HH.isEndless(no) ? endlessOpen(d) && no <= endlessNext(d) : HH.stageOpen(prog(d), no);
+const starStr = n => '★'.repeat(n) + '☆'.repeat(3 - n);
+// いまのターン数で取れる星(遊んでいる間の表示用。エンドレスは星なし)
+function starNow() {
+  if (HH.isEndless(S.floor)) return null;
+  const [t3, t2] = HH.starTurns(S.floor, S.diff), t = S.turn;
+  return t < t3 ? { n: 3, left: t3 - t } : t < t2 ? { n: 2, left: t2 - t } : { n: 1, left: 0 };
 }
-function recordBest() { if (S.mode === 'stage' && S.floor > meta.best) { meta.best = S.floor; saveMeta(); track('user_props', { bestFloor: meta.best, clears: meta.clears }); } }
+// クリアを記録する。新しく開いた章・難しさがあれば、その知らせを返す
+function recordClear() {
+  if (HH.isEndless(S.floor)) { // エンドレス: 星はなく、どこまで進んだかだけを残す
+    const d = S.diff === 'hard' ? 'hard' : 'normal', best = meta.endless[d] || 0, no = S.floor;
+    meta.endless[d] = Math.max(best, no); meta.endlessWins[d] = (meta.endlessWins[d] || 0) + 1;
+    meta.clearN = (meta.clearN || 0) + 1; meta.sinceAd = (meta.sinceAd || 0) + 1; saveMeta();
+    track('endless_clear', { stage: no, diff: S.diff, turns: S.result.turns });
+    return { first: no > best, newBest: no > best, news: no > best ? ['到達 ' + floorLabel(no) + '！'] : [] };
+  }
+  const P = prog(S.diff), r = S.result, no = S.floor, old = P[no] || { stars: 0, best: 0 };
+  const chOpen = [...Array(10)].map((_, c) => HH.chapterOpen(P, c)), wasHard = hardOpen();
+  const rec = { stars: Math.max(old.stars || 0, r.stars), best: old.best ? Math.min(old.best, r.turns) : r.turns };
+  P[no] = rec; meta.clearN = (meta.clearN || 0) + 1; meta.sinceAd = (meta.sinceAd || 0) + 1; saveMeta();
+  const news = [];
+  for (let c = 1; c < 10; c++) if (!chOpen[c] && HH.chapterOpen(P, c)) news.push('第' + (c + 1) + '章「' + HH.CHAPTERS[c].name + '」が開いた！');
+  if (!wasHard && hardOpen()) news.push('「むずかしい」が選べるようになった！');
+  if (no === LAST_FLOOR && !old.stars) news.push('「果てなき深淵」が開いた！ステージ101から先は、どこまでも続く');
+  track('stage_clear', { stage: no, diff: S.diff, turns: r.turns, stars: r.stars, best: rec.best });
+  return { first: !old.stars, newBest: !old.best || r.turns < old.best, more: r.stars > (old.stars || 0), news };
+}
 
 // ---- タイトル ----
 function showTitle() {
   screen = 'title'; stack = []; updateMusic();
   const run = loadRun(), done = LESSONS.filter(l => meta.lessons.includes(l.id)).length, total = LESSONS.length;
-  const fresh = !done && !run && !meta.runs, cont = run && run.phase !== 'win';
+  const fresh = !done && !run && !meta.runs, cont = run && run.mode === 'stage' && (run.phase === 'play' || run.phase === 'dead');
   let o = '<div class="t-top"><h1 class="logo">ひとふで勇者</h1><p class="t-sub">指でなぞって、一筆で斬りぬけろ</p></div><div class="t-bot">';
-  if (fresh) o += '<button class="btn main" data-act="lessonIntro:l1">チュートリアル</button><button class="btn" data-act="stageNew">冒険にでる</button>';
+  if (fresh) o += '<button class="btn main" data-act="lessonIntro:l1">チュートリアル</button><button class="btn" data-act="stages">ステージをえらぶ</button>';
   else {
-    if (cont) o += '<button class="btn main" data-act="stageContinue">つづきから<small>' + floorLabel(run.floor) + '（' + HH.chapterInfo(run.floor).name + '）・ Lv' + run.hero.lv + '</small></button>';
-    o += '<button class="btn' + (cont ? '' : ' main') + '" data-act="stageNew">' + (cont ? 'はじめから' : '冒険にでる') + '<small>地下100階の魔竜をめざす</small></button>' +
+    if (cont) o += '<button class="btn main" data-act="stageContinue">つづきから<small>' + (isHard(run) ? '【むずかしい】' : '') + floorLabel(run.floor) + '（' + HH.chapterInfo(run.floor).name + '）</small></button>';
+    o += '<button class="btn' + (cont ? '' : ' main') + '" data-act="stages">ステージをえらぶ</button>' +
       '<button class="btn" data-act="lessons">チュートリアル' + (done < total ? '<span class="badge">' + done + ' / ' + total + '</span>' : ' ✓') + '</button>';
   }
-  if (meta.best) o += '<p class="rec">最深記録：' + floorLabel(meta.best) + (meta.clears ? '　魔竜討伐 ' + meta.clears + '回' : '') + '</p>';
   o += '<div class="btns2"><button class="btn ghost" data-act="help">遊び方</button><button class="btn ghost" data-act="settings">設定</button></div></div>';
   overlay(o, true, { cls: 'demo', box: 'title' });
   demoStart(); demoPlace();
@@ -1244,8 +1315,9 @@ function demoPlace() {
   app.style.transform = 'translateY(' + Math.round(cy - my) + 'px) scale(' + k.toFixed(3) + ')';
 }
 
-// ---- タイトルの背景: 勇者が自動で一筆書きをして、連撃を決め続けるデモ ----
-// 本物のルール(HH.turn)と描画をそのまま使う。音・振動・バナーは出さず、保存・記録にも触れない。
+// ---- タイトルの背景: 本物のステージを、先を読む自動プレイが少ないターンでクリアしてみせるデモ ----
+// 本物のルール(HH.turn)・本物の盤面(ふつう)と描画をそのまま使う。音・振動・バナーは出さず、保存・記録にも触れない。
+// クリアしたら盤面に星とターン数を出して、次の章のステージへ。
 const demo = { token: 0, running: false, quiet: false, turns: 0, ch: Math.floor(Math.random() * 10) };
 const DIRS8 = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
 function demoActive() { return screen !== 'game' && overlayFn === showTitle && !document.hidden; }
@@ -1259,58 +1331,67 @@ function demoStop() { // ゲームを始めるとき。走っているデモは�
   demo.token++; demo.running = false; demo.quiet = false; document.body.classList.remove('titlemode'); $('app').style.transform = '';
   busy = false; dragging = false; path = []; pv = null; fx.pool = null; fx.parts.length = 0; fx.floats.length = 0; fx.marks.length = 0;
 }
-// 章ごとに景色を変えながら、新しい盤面を用意する(勇者は少し強め・HPは減っても戻す・階段は出さない)
+// 章ごとに景色を変えながら、ボス以外のステージを順に見せる(勇者も敵も本物の強さ)
 function demoBoard() {
-  demo.ch = (demo.ch + 1) % 10; demo.turns = 0;
-  const f = demo.ch * HH.CH_LEN + 2 + Math.floor(Math.random() * 7), st = HH.newGame((Math.random() * 4294967296) | 0), h = st.hero;
-  h.atk = Math.round(HH.expectAt(HH.BAL.expect.atk, f)); h.maxhp = h.hp = Math.round(HH.expectAt(HH.BAL.expect.hp, f) * 3);
-  h.swordPow = 1 + Math.floor(f / 12); h.lv = 1 + Math.floor(f / 3); h.next = 1e12;
-  st.floor = f - 1; HH.nextFloor(st);
-  h.atk = Math.round(h.atk * 3); st.quota = 1e9; // 盤面ができてから強くする(敵は強くならない)。階段は出さない
-  // 連撃が映えるように敵を多めに置く(ボスと岩はそのまま)
-  const cells = []; HH.eachCell((x, y) => { const t = st.grid[y][x]; if (t && t.k !== 'enemy' && t.k !== 'rock' && !(x === h.x && y === h.y)) cells.push([x, y]); });
-  cells.sort(() => Math.random() - 0.5);
-  while (HH.countEnemies(st) < 10 && cells.length) { const [x, y] = cells.pop(); st.grid[y][x] = HH.makeEnemy(st); }
-  // {剣} は敵2体ぶんほど(連撃の倍率で3〜4体まとめて倒せる)
-  let sum = 0, n = 0; HH.eachCell((x, y) => { const t = st.grid[y][x]; if (t && t.k === 'enemy' && !t.boss) { sum += t.hp; n++; } });
-  if (n) h.atk = Math.max(h.atk, Math.round(sum / n * 2));
-  S = st; enterBoard('', '');
+  demo.ch = (demo.ch + 1) % 10; demo.turns = 0; demo.done = false;
+  const no = demo.ch * HH.CH_LEN + 1 + Math.floor(Math.random() * (HH.CH_LEN - 1));
+  S = HH.newStage(no, 'normal'); S.tut = null;
+  enterBoard('', '');
 }
-// 連撃が多く決まる線を探す(上位の線だけ残しながら広げる)
+// 線の点数(tools/stage_sim.js の上手な自動プレイと同じ考え方): 倒す・ボスを削る・傷つかない・階段へ急ぐ
+function demoScore(p, R) {
+  const h = S.hero; let sc = 0;
+  for (const key in R.marks) { if (R.marks[key] !== 'kill') continue; const [x, y] = key.split(',').map(Number); sc += S.grid[y][x].boss ? 400 : 40 + (S.stairs ? 0 : 10); }
+  if (R.bump && R.bump.dmg) { const e = S.grid[R.bump.y][R.bump.x]; sc += (e.boss ? 160 : 25) * R.bump.dmg / e.maxhp; }
+  if (R.taken >= h.hp) sc -= 1e5;
+  sc -= 70 * R.taken / h.hp;
+  sc += 40 * Math.min(R.heal, h.maxhp - h.hp) / h.maxhp;
+  if (!R.incoming) sc += 0.5 * R.guardGain;
+  if (R.stairs) sc += 130 + 25 * S.overtime;
+  return sc - p.length * 0.05;
+}
+// いちばん点の高い線を探す(長さごとに上位の線だけ残しながら広げる)
 function demoPick() {
   const h = S.hero; let layer = [[]], best = null;
-  for (let d = 0; d < 14 && layer.length; d++) {
+  for (let d = 0; d < 16 && layer.length; d++) {
     const next = [];
     for (const pth of layer) {
       const last = pth.length ? pth[pth.length - 1] : [h.x, h.y];
       for (const [dx, dy] of DIRS8) {
         const x = last[0] + dx, y = last[1] + dy;
         if (!HH.canAdd(S, pth, x, y)) continue;
-        const p = pth.concat([[x, y]]), R = HH.sim(S, p);
-        const sc = R.kills * 100 + R.kills * R.kills * 40 + (R.bump ? R.bump.dmg * 0.3 : 0) + R.pool * 0.1 - p.length * 1.5 + Math.random() * 6;
+        const p = pth.concat([[x, y]]), R = HH.sim(S, p), sc = demoScore(p, R);
         if (!best || sc > best.sc) best = { p, sc };
-        if (!R.ended) next.push({ p, k: sc + R.pool * 3 });
+        if (!R.ended) next.push({ p, k: sc + R.pool * 4 });
       }
     }
-    next.sort((a, b) => b.k - a.k); layer = next.slice(0, 10).map(o => o.p);
+    next.sort((a, b) => b.k - a.k); layer = next.slice(0, 12).map(o => o.p);
   }
-  return best ? best.p : [];
+  return best ? best.p : []; // どこにも進めなければ力をためる
 }
 async function demoLoop(token) {
   await sleep(900);
   while (demo.token === token) {
     if (!demoActive() || busy) { await sleep(300); continue; }
-    if (S.phase !== 'play' || demo.turns >= 6) { fx.fade = 0; await tween(fx, 'fade', 1, 400); if (demo.token !== token) return; demoBoard(); await sleep(700); continue; }
+    if (S.phase !== 'play' || demo.turns >= 40) { // クリア・力尽きた・長引いた → 次のステージへ
+      if (S.phase === 'clear' && !demo.done) {
+        demo.done = true;
+        const cx = GW * s / 2, cy = GH * s / 2;
+        floatText(cx, cy, starStr(S.result.stars), '#ffe27a', 34, -0.25);
+        await sleep(1600); if (demo.token !== token) return;
+      }
+      fx.fade = 0; await tween(fx, 'fade', 1, 400); if (demo.token !== token) return; demoBoard(); await sleep(700); continue;
+    }
     const p = demoPick();
     dragging = true; setPath([]);
-    for (let i = 1; i <= p.length; i++) { await sleep(130); if (demo.token !== token) return; setPath(p.slice(0, i)); }
-    await sleep(380); if (demo.token !== token) return;
+    for (let i = 1; i <= p.length; i++) { await sleep(120); if (demo.token !== token) return; setPath(p.slice(0, i)); }
+    await sleep(360); if (demo.token !== token) return;
     dragging = false; setPath([]);
     busy = true; fx.pool = S.hero.atk + HH.chargeBonus(S.hero); fx.mul = 1;
     try { for (const ev of HH.turn(S, p)) { if (demo.token !== token) return; await animate(ev); } }
     finally { if (demo.token === token) { busy = false; fx.pool = null; } }
-    S.hero.hp = S.hero.maxhp; demo.turns++;
-    await sleep(900);
+    demo.turns++;
+    await sleep(700);
   }
 }
 
@@ -1324,7 +1405,7 @@ function showLessons() {
     o += '<button class="' + (d ? 'done' : '') + (l.id === nextId ? ' next' : '') + '" data-act="lessonIntro:' + l.id + '"><span class="no">' + (d ? '✓' : i + 1) + '</span><span><b>' + l.title + '</b><small>' + l.sub + '</small></span></button>';
   });
   o += '</div>';
-  const foot = (nextId ? '' : '<button class="btn main" data-act="stageNew">冒険にでる</button>') + '<button class="btn ghost" data-act="toTitle">タイトルへ</button>';
+  const foot = (nextId ? '' : '<button class="btn main" data-act="stages">ステージへ</button>') + '<button class="btn ghost" data-act="toTitle">タイトルへ</button>';
   overlay(o, true, { head: '<h2>チュートリアル</h2>', foot });
 }
 let introId = 'l1';
@@ -1358,7 +1439,7 @@ function showLessonClear() {
   const L = S.lesson, i = lessonIndex(L.id), next = LESSONS[i + 1];
   const head = '<h2 class="win">クリア！</h2><p class="rec">レッスン' + (i + 1) + '　' + L.title + '</p>';
   let foot = next ? '<button class="btn main" data-act="lessonIntro:' + next.id + '">次のレッスンへ<small>' + next.title + '</small></button>'
-    : '<button class="btn main" data-act="stageNew">冒険にでる<small>地下100階の魔竜をめざす</small></button>';
+    : '<button class="btn main" data-act="stages">ステージへ<small>100ステージ・少ないターンで星3をめざす</small></button>';
   foot += '<div class="btns2"><button class="btn ghost" data-act="lessonStart:' + L.id + '">もう一度</button><button class="btn ghost" data-act="lessons">レッスン一覧</button></div>';
   overlay('<div class="intro"><p><span>' + L.clear + '</span></p></div>', false, { head, foot });
 }
@@ -1369,21 +1450,58 @@ function showLessonFail() {
     { head: '<h2 class="bad">' + (turns ? 'ターン切れ…' : 'やられてしまった…') + '</h2>', foot: '<button class="btn main" data-act="lessonStart:' + S.lessonId + '">もう一度</button><button class="btn ghost" data-act="lessons">レッスン一覧</button>' });
 }
 
-// ---- 冒険(ローグライク) ----
-function stageNew() {
-  const run = loadRun();
-  if (run && run.phase !== 'win') {
-    sub(() => overlay('<h2>はじめから？</h2><p class="lead">いまの冒険（' + floorLabel(run.floor) + '）は消えてしまいます。</p>' +
-      '<button class="btn main" data-act="stageNewForce">はじめから遊ぶ</button><button class="btn ghost" data-act="back">やめる</button>', true));
+// ---- ステージ選択 ----
+const sel = { diff: 'normal', ch: 0 }; // ステージ選択でいま見ている難しさと章
+function showStages() {
+  screen = 'title'; updateMusic();
+  if (sel.diff === 'hard' && !hardOpen()) sel.diff = 'normal';
+  const P = prog(sel.diff);
+  let head = '<h2>ステージをえらぶ</h2>';
+  if (hardOpen()) head += '<div class="tabs">' + ['normal', 'hard'].map(d => '<button class="' + (d === sel.diff ? 'on' : '') + '" data-act="selDiff:' + d + '">' + HH.DIFFS[d].name + '　★' + HH.totalStars(prog(d)) + '</button>').join('') + '</div>';
+  let o = '<div class="chaps">';
+  for (let c = 0; c < 10; c++) {
+    const open = HH.chapterOpen(P, c), got = [...Array(10)].reduce((n, _, i) => n + ((P[10 * c + i + 1] || {}).stars || 0), 0);
+    o += '<button class="' + (c === sel.ch ? 'on' : '') + (open ? '' : ' lock') + '" data-act="selCh:' + c + '"><b>' + (open ? c + 1 : '🔒') + '</b><small>' + (open ? '★' + got : '') + '</small></button>';
+  }
+  o += '</div>';
+  const eo = endlessOpen(sel.diff);
+  o += '<button class="endlessbtn' + (sel.ch === 10 ? ' on' : '') + (eo ? '' : ' lock') + '" data-act="selCh:10"><b>' + (eo ? '∞' : '🔒') + '</b>果てなき深淵</button>';
+  const c = sel.ch, ch = HH.CHAPTERS[Math.min(c, 9)];
+  if (c === 10) { // エンドレス
+    o += '<h3 class="chname">果てなき深淵</h3>';
+    if (!eo) o += '<p class="lead lockmsg">ステージ100（' + HH.ENAME[HH.CHAPTERS[9].boss] + '）を倒すと開きます</p>';
+    else {
+      const dk = sel.diff === 'hard' ? 'hard' : 'normal', best = meta.endless[dk] || 0, wins = meta.endlessWins[dk] || 0, nx = endlessNext(sel.diff);
+      o += '<p class="lead lockmsg">ステージ101から先は、どこまでも続く。<br>盤面は挑戦のたびに変わり、負けても先へ進める</p>' +
+        (best ? '<p class="rec" style="text-align:center">到達　' + floorLabel(best) + '・クリア ' + wins + '回</p>' : '') +
+        '<button class="btn main" data-act="play:' + nx + '">' + floorLabel(nx) + 'へ挑む</button>';
+    }
+    overlay(o, true, { head, foot: '<button class="btn ghost" data-act="toTitle">タイトルへ</button>' });
     return;
   }
-  startStage();
+  o += '<h3 class="chname">第' + (c + 1) + '章　' + ch.name + '</h3>';
+  if (!HH.chapterOpen(P, c)) {
+    o += '<p class="lead lockmsg">第' + c + '章のボス（' + floorLabel(c * HH.CH_LEN) + '）を倒すと開きます</p>';
+  } else {
+    o += '<div class="stages">';
+    for (let i = 1; i <= HH.CH_LEN; i++) {
+      const no = c * HH.CH_LEN + i, r = P[no], open = HH.stageOpen(P, no), boss = HH.isBossFloor(no);
+      o += '<button class="' + (open ? '' : 'lock') + (boss ? ' boss' : '') + (r && r.stars === 3 ? ' perfect' : '') + '" data-act="play:' + no + '"' + (open ? '' : ' disabled') + '>' +
+        '<b>' + (open ? no : '🔒') + '</b><small>' + (boss ? 'ボス' : '') + '</small><i>' + (r ? starStr(r.stars) : open ? '☆☆☆' : '') + '</i></button>';
+    }
+    o += '</div>';
+  }
+  overlay(o, true, { head, foot: '<button class="btn ghost" data-act="toTitle">タイトルへ</button>' });
 }
-function startStage() {
-  demoStop(); S = HH.newGame(); screen = 'game'; ad.fail = null; enemyQueue = []; meta.runs++; saveMeta();
+// ステージを始める(やり直しも同じ: いつも同じ盤面から)
+function startStage(no, diff) {
+  demoStop(); S = HH.newStage(no, diff); screen = 'game'; ad.fail = null; enemyQueue = []; meta.runs++; saveMeta();
+  sel.diff = S.diff; sel.ch = HH.isEndless(no) ? 10 : HH.chapterOf(no);
   closeOverlay(); layout(); enterFloor(); saveRun();
-  track('run_start', { floor: 1, clears: meta.clears });
+  track('stage_start', { stage: no, diff: S.diff });
 }
+// クリア画面から次へ進むとき(区切りの広告の基準は maybeInterstitial のところ)
+function afterClear(go) { closeOverlay(); if (clearInfo && clearInfo.review) go(); else maybeInterstitial(go); }
 function continueStage() {
   const run = loadRun(); if (!run) { show(showTitle); return; }
   demoStop(); S = run; screen = 'game'; ad.fail = null; enemyQueue = []; closeOverlay(); layout();
@@ -1392,13 +1510,14 @@ function continueStage() {
   if (S.phase !== 'play') { fx.fade = 0.6; resumeGame(); }
 }
 function enterFloor() {
-  const boss = HH.findBoss(S), ch = HH.chapterInfo(S.floor), first = HH.floorInChapter(S.floor) === 0;
-  if (first && S.floor <= LAST_FLOOR) enterBoard('第' + (HH.chapterOf(S.floor) + 1) + '章　' + ch.name, floorLabel(S.floor) + '〜' + (S.floor + HH.CH_LEN - 1) + '階');
-  else enterBoard(floorLabel(S.floor), boss ? 'ボス：' + boss.name : ch.name);
+  const boss = HH.findBoss(S), ch = HH.chapterInfo(S.floor), tag = isHard(S) ? '　【むずかしい】' : '';
+  enterBoard(floorLabel(S.floor), (boss ? 'ボス：' + boss.name : HH.isEndless(S.floor) ? ch.name : '第' + (HH.chapterOf(S.floor) + 1) + '章　' + ch.name) + tag);
   fx.hint = floorHint(S.floor); infoDirty = true;
-  recordBest(); checkNewEnemies();
+  checkNewEnemies();
 }
 function enterBoard(title, sub) {
+  // 前の盤面(タイトルのデモなど)の演出が残っていると、勇者の絵の位置をあとから書き換えてしまう(絵と本当の勇者がずれる)。先に全部止める
+  for (let i = tweens.length - 1; i >= 0; i--) { const w = tweens[i]; if (w.obj === fx.hv || w.obj === fx.off || w.obj === fx) { tweens.splice(i, 1); w.res(); } }
   const h = S.hero; fx.hv.x = h.x; fx.hv.y = h.y; fx.off.x = fx.off.y = 0; fx.parts.length = 0; fx.floats.length = 0; fx.marks.length = 0;
   fx.pool = null; fx.flash = null; dragging = false; path = []; pv = null; dragWarn = ''; hideTip();
   let i = 0; eachCell((x, y) => { const t = S.grid[y][x]; if (t) t._born = performance.now() + 120 + (i++) * 9; });
@@ -1420,53 +1539,37 @@ function showEnemyCard() {
   overlay('<p class="rec">' + (e.boss ? 'ボスがあらわれた！' : 'はじめて出会う敵') + '</p><div class="enemycard"><img src="' + IMG[e.type] + '"><div><b>' + e.name + '</b><p>' + ENEMY_INFO[e.type](e) + '</p></div></div>' +
     '<p class="note">長押しで、いつでも説明</p>', false, { x: 'enemyOk', foot: '<button class="btn main" data-act="enemyOk">わかった</button>' });
 }
-function showRest() {
-  const h = S.hero, sc = HH.smithCost(S), pc = HH.potionCost(S), T = HH.tierOf(S.floor);
-  const head = '<h2>' + floorLabel(S.floor) + ' 突破！</h2>' + (HH.isBossFloor(S.floor) && S.floor < LAST_FLOOR ? '<p class="rec">第' + (HH.chapterOf(S.floor) + 1) + '章クリア！ 次は「' + HH.chapterInfo(S.floor + 1).name + '」</p>' : '') +
-    '<div class="statline"><span>HP ' + h.hp + '/' + h.maxhp + '</span><span>' + ic('sword') + h.atk + '</span><span>' + ic('coin') + h.gold + 'G</span></div>' + adaptLine();
-  let o = '<h3>ショップ</h3><div class="shop">' +
-    '<button data-act="buy:potion"' + (h.gold < pc || h.hp >= h.maxhp ? ' disabled' : '') + '><b>薬草</b><small>' + (h.hp >= h.maxhp ? 'HPは満タン' : 'HPを半分回復') + '</small><i>' + pc + 'G</i></button>' +
-    '<button data-act="buy:smith"' + (h.gold < sc ? ' disabled' : '') + '><b>鍛冶</b><small>{剣} +' + HH.smithGain(S) + '</small><i>' + sc + 'G</i></button></div>' +
-    '<h3>祝福をひとつ選ぶ<small>' + (S.extraPick ? 'もう1つ選べます' : '選ぶと次の階へ') + '</small></h3><div class="cards">';
-  for (const id of S.offers) {
-    const c = CARDS.find(c => c.id === id), n = h.cards[id] || 0;
-    o += '<button data-act="card:' + id + '"><em>' + c.ch + '</em><span><b>' + c.name + (n ? '<span class="lv">（' + (n + 1) + 'つ目）</span>' : '') + '</b><small>' + c.desc(T) + '</small></span></button>';
-  }
-  o += '</div>';
-  let foot = '';
-  if (!S.offers.length) foot += '<button class="btn main" data-act="nextFloor">次の階へ</button>';
-  if (adsSupported() && !S.blessingAdUsed && S.offers.length >= 2 && adLeft() > 0) foot += adButton('blessing', '広告を見て、祝福を2つ選ぶ', '');
+// ---- クリア・力尽きた ----
+let clearInfo = null; // いまのクリアの記録(画面を開き直しても同じものを出す)
+function showStageClear() {
+  const r = S.result, no = S.floor, ci = clearInfo || {}, endless = HH.isEndless(no);
+  const next = canPlay(no + 1, S.diff);
+  const head = '<h2 class="win">' + floorLabel(no) + ' クリア！</h2>' + (endless ? '' : '<p class="bigstars">' + starStr(r.stars) + '</p>');
+  let o = '';
+  for (const m of ci.news || []) o += '<p class="lead"><b>' + m + '</b></p>';
+  let foot = next ? '<button class="btn main" data-act="nextStage">次のステージへ<small>' + floorLabel(no + 1) + '</small></button>' : '';
+  foot += endless ? '<button class="btn ghost" data-act="stages">ステージ選択</button>'
+    : '<div class="btns2"><button class="btn' + (next ? ' ghost' : ' main') + '" data-act="again">もう一度</button><button class="btn ghost" data-act="stages">ステージ選択</button></div>';
   overlay(o, false, { head, foot });
 }
-// 次の階の敵の強さ補正(勇者の強さと手ごたえに合わせて上がる)
-function adaptLine() {
-  const A = HH.adaptFor({ mode: S.mode, hero: S.hero, floor: S.floor + 1, heat: S.heat });
-  if (A.hp < 1.05 && A.atk < 1.05) return '';
-  return '<p class="rec">次の階の敵　HP ×' + A.hp.toFixed(2) + '・攻撃 ×' + A.atk.toFixed(2) + (A.heat ? '　手ごたえ +' + Math.round(A.heat * 100) + '%' : '') + '</p>';
-}
 function showDead() {
-  const can = adsSupported() && S.reviveFloor !== S.floor && adLeft() > 0;
-  let foot = can ? adButton('revive', '広告を見て、その場で復活', 'HP全回復') : '';
-  foot += '<button class="btn main" data-act="retry"' + (ad.pending ? ' disabled' : '') + '>この階をやり直す<small>HPを6割まで回復して、新しい盤面で</small></button>' +
-    '<button class="btn ghost" data-act="giveUp"' + (ad.pending ? ' disabled' : '') + '>あきらめてタイトルへ</button>';
-  overlay('<p class="lead">' + floorLabel(S.floor) + '</p>' + statLine(), false, { head: '<h2 class="bad">力尽きた…</h2>', foot });
-}
-function showWin() {
-  if (!S.winCounted) {
-    S.winCounted = true; meta.clears++; saveMeta(); saveRun(); sfx.win();
-    track('game_clear', { clears: meta.clears }); recordBest();
-    if (!meta.reviewAsked) { meta.reviewAsked = true; saveMeta(); setTimeout(() => post('requestReview', {}), 1500); }
-  }
-  overlay('<p class="lead">地下100階、踏破。</p>' + statLine(), false, { head: '<h2 class="win">魔竜を倒した！</h2>',
-    foot: '<button class="btn main" data-act="endless">さらに深くへ<small>終わりのない深淵</small></button><button class="btn ghost" data-act="finish">冒険を終える</button>' });
+  const can = adsSupported() && !S.reviveUsed && adLeft() > 0;
+  let foot = can ? adButton('revive', '広告を見て、その場で復活', 'HP全回復・ターンはそのまま数える（1回の挑戦で1度まで）') : '';
+  const endless = HH.isEndless(S.floor), dis = ad.pending ? ' disabled' : '';
+  if (endless) foot += '<button class="btn main" data-act="skipStage"' + dis + '>次のステージへ<small>' + floorLabel(S.floor + 1) + '</small></button>' +
+    '<div class="btns2"><button class="btn ghost" data-act="again"' + dis + '>別の盤面でもう一度</button><button class="btn ghost" data-act="stages"' + dis + '>ステージ選択</button></div>';
+  else foot += '<button class="btn main" data-act="again"' + dis + '>もう一度<small>' + floorLabel(S.floor) + 'のはじめから（いつも同じ盤面）</small></button>' +
+    '<button class="btn ghost" data-act="stages"' + dis + '>ステージ選択</button>';
+  overlay('<p class="lead">' + floorLabel(S.floor) + '</p><p class="note">' + (endless ? '負けても、ステージは戻らない。次のステージへ進もう' : '盤面はいつも同じ。どの敵が先に攻撃してくるか、覚えておこう') + '</p>', false, { head: '<h2 class="bad">力尽きた…</h2>', foot });
 }
 
 // ---- メニュー・設定・遊び方 ----
 function showMenu() {
   let o = '<button class="btn main" data-act="resume">つづける</button>';
   if (S.mode === 'lesson') o += '<button class="btn" data-act="lessonStart:' + S.lessonId + '">やり直す</button><button class="btn" data-act="lessons">レッスン一覧</button>';
+  else o += '<div class="btns2"><button class="btn" data-act="again">やり直す<small>同じ盤面のはじめから</small></button><button class="btn" data-act="stages">ステージ選択</button></div>';
   o += '<div class="btns2"><button class="btn" data-act="help">遊び方</button><button class="btn" data-act="settings">設定</button></div>' +
-    '<button class="btn ghost" data-act="toTitle">タイトルへ' + (S.mode === 'stage' ? '<small>冒険は保存されます</small>' : '') + '</button>';
+    '<button class="btn ghost" data-act="toTitle">タイトルへ' + (S.mode === 'stage' ? '<small>このステージは途中から続けられます</small>' : '') + '</button>';
   overlay(o, false, { head: '<h2>メニュー</h2>', x: 'resume' });
 }
 function showSettings() {
@@ -1481,15 +1584,13 @@ function showSettings() {
     '<div class="it"><span>プライバシーポリシー</span><button class="tog" data-act="privacy">開く</button></div>';
   if (consentApplicable) o += '<div class="it"><span>広告の同意設定を管理<small>パーソナライズ広告への同意</small></span><button class="tog" data-act="consent">開く</button></div>';
   if (NATIVE) o += '<div class="it"><span>レビューを書く<small>感想をお聞かせください</small></span><button class="tog" data-act="review">開く</button></div>';
-  if (devAds()) o += '<div class="sec">開発者用</div>' +
-    '<div class="it"><span>広告のあとの音を確認<small>テスト広告を流し、閉じたあとに音とBGMが戻ったかを表示</small></span><button class="tog" data-act="ad:test"' + (ad.pending ? ' disabled' : '') + '>' + (ad.pending === 'test' ? '再生中…' : '試す') + '</button></div>';
   o += '</div><p class="ver">ひとふで勇者 ver ' + (window.hhAppVersion || 'web') + '</p>';
   overlay(o, screen !== 'game', { head: '<h2>設定</h2>', foot: '<button class="btn" data-act="back">閉じる</button>', x: 'back' });
 }
 let chargeAsk = 0; // 「もう一度タップで力をためる」の受付時刻
 let helpTab = 'basic';
 function showHelp() {
-  const tabs = [['basic', '基本'], ['tiles', 'マス'], ['enemy', '敵'], ['adv', '冒険']];
+  const tabs = [['basic', '基本'], ['tiles', 'マス'], ['enemy', '敵'], ['adv', 'ステージ']];
   const gi = (img, html) => '<div class="gi">' + (img ? '<img src="' + IMG[img] + '">' : '') + '<div>' + html + '</div></div>';
   let body = '';
   if (helpTab === 'basic') body =
@@ -1501,21 +1602,28 @@ function showHelp() {
     gi(null, 'なぞっている間、盤面の下に<b>結果の予想</b>が出ます。来た道を戻ると取り消し。勇者まで戻すか、画面下の<b>✕</b>に指を合わせてはなすとキャンセル。') +
     gi(null, '勇者を<b>2回タップ</b>すると<b>力をためる</b>（1ターン使う）。となりの岩が砕け、次の線の {剣} が増えます。重ねてためることもできます。') +
     gi(null, 'マスを<b>長押し</b>すると、敵やマスのくわしい説明が見られます。');
-  else if (helpTab === 'tiles') body = ['sword', 'heart', 'shield', 'coin', 'stairs', 'rock', 'ash', 'floor'].map(k => gi(k, '<b>' + TILE_NAME[k] + '</b>　' + TILE_INFO[k](S.hero))).join('');
-  else if (helpTab === 'enemy') body = HH.CHAPTERS.map((ch, i) => {
-    const e = HH.makeEnemy({ floor: i * HH.CH_LEN + 1 }, ch.star), bo = HH.makeEnemy({ floor: (i + 1) * HH.CH_LEN }, ch.boss);
-    return '<div class="sec2">第' + (i + 1) + '章　' + ch.name + '</div>' +
-      gi(ch.star, '<b>' + e.name + '</b>　' + ENEMY_INFO[ch.star](e)) + gi(ch.boss, '<b>' + bo.name + '</b>　' + ENEMY_INFO[ch.boss](bo));
-  }).join('');
+  else if (helpTab === 'tiles') body = ['sword', 'heart', 'shield', 'stairs', 'rock', 'ash', 'floor'].map(k => gi(k, '<b>' + TILE_NAME[k] + '</b>　' + TILE_INFO[k](S.hero))).join('');
+  else if (helpTab === 'enemy') { // まだ開いていない章の敵は見せない(どちらかの難しさで開いた章だけ)
+    const open = i => HH.chapterOpen(prog('normal'), i) || HH.chapterOpen(prog('hard'), i);
+    body = HH.CHAPTERS.map((ch, i) => {
+      if (!open(i)) return '';
+      const e = HH.makeEnemy({ floor: i * HH.CH_LEN + 1 }, ch.star), bo = HH.makeEnemy({ floor: (i + 1) * HH.CH_LEN }, ch.boss);
+      return '<div class="sec2">第' + (i + 1) + '章　' + ch.name + '</div>' +
+        gi(ch.star, '<b>' + e.name + '</b>　' + ENEMY_INFO[ch.star](e)) + gi(ch.boss, '<b>' + bo.name + '</b>　' + ENEMY_INFO[ch.boss](bo));
+    }).join('');
+    if (HH.CHAPTERS.some((_, i) => !open(i))) body += gi(null, 'この先の章の敵は、章を開くと見られます。');
+  }
   else body =
-    gi('stairs', '決められた数の敵を倒すと<b>階段</b>があらわれます。なぞると次の階へ。階段が出たあとは<b>剣やハートなどのアイテムは補充されず</b>（倒した敵のマスには落ちる）、敵は少しずつ強くなります。') +
+    gi('stairs', '決められた数の敵を倒すと<b>階段</b>があらわれます。なぞると<b>ステージクリア</b>。階段が出たあとは、敵が少しずつ強くなります。敵や岩を通らずに行けるときは、画面下の<b>「階段へ」</b>で自動で階段まで進めます。') +
+    gi(null, '<b>少ないターンでクリアするほど星が増えます</b>（★1〜★3）。遊んでいる間、上に「いま取れる星」と、あと何ターンで星が減るかが出ます。') +
+    gi(null, '盤面は<b>いつも同じ</b>。同じ動きをすれば、補充されるマスまで同じです。どの順で倒せば早いか、どこで遠回りしたかを考えて、★3をめざそう。') +
+    gi('hero', '勇者の強さはステージごとに決まっていて、<b>育ちません</b>。どのステージからでも、同じ条件で挑戦できます。') +
     gi('sword', '線は<b>何マスでも</b>なぞれます。なぞったマスには新しいマスが補充されます（階段が出るまで）。') +
-    gi('rock', '地下2階からは<b>岩</b>の地形。岩も、岩と岩のななめのすき間も通れません。バクダンの爆発で壊せます。') +
-    gi('heart', '敵を倒すと経験値。<b>レベルアップ</b>でHP全回復・{剣}+1。') +
-    gi('coin', '階段をくだると<b>休憩所</b>。コインで薬草・鍛冶を買い、<b>祝福</b>（強化）をひとつ選べます。') +
-    gi(null, '勇者が強く育つほど、<b>敵もそれに合わせて強く</b>なります（平均より強いぶん）。さらに、楽に階を突破し続けると<b>手ごたえ</b>が上がって敵が手ごわくなり、苦戦したりやられたりすると下がります。今の補正は休憩所で見られます。') +
-    gi('king', '10階ごとに章が変わり、章の最後（10階目）に<b>ボス</b>。ボスは<b>1ターンに最大HPの4割まで</b>しか削れません。何回かに分けて削ろう。') +
-    gi(null, 'やられたら、<b>その階をやり直せます</b>（HPは6割まで回復）。地下100階の先は<b>深淵</b>。どこまで潜れるか挑戦しよう。');
+    gi('rock', 'ステージ2からは<b>岩</b>の地形。岩も、岩と岩のななめのすき間も通れません。バクダンの爆発で壊せます。') +
+    gi('king', '10ステージごとに章が変わり、章の最後（10ステージ目）に<b>ボス</b>。ボスは<b>1ターンに最大HPの4割まで</b>しか削れず、それ以上は<b>ガード</b>されます。何回かに分けて削ろう。') +
+    gi(null, '章の中は、前のステージをクリアすると次へ進めます。章の最後の<b>ボスを倒すと、次の章</b>が遊べるようになります。星は、少ないターンでクリアできたかの記録です。') +
+    gi(null, 'ステージ100（魔竜）をクリアすると<b>むずかしい</b>が選べるようになります。同じ100ステージを、強い敵で遊べます。') +
+    gi(null, 'ステージ100をクリアすると<b>果てなき深淵</b>が開きます。ステージ101から先は、どこまでも続き、盤面は挑戦のたびに変わります。負けても、別の盤面でもう一度挑むか、<b>そのまま次のステージへ</b>進めます。ステージは戻らないので、どこまで行けるか挑戦しよう。');
   overlay('<div class="guide">' + body + '</div>', screen !== 'game', {
     head: '<h2>遊び方</h2><div class="tabs">' + tabs.map(([k, n]) => '<button class="' + (k === helpTab ? 'on' : '') + '" data-act="tab:' + k + '">' + n + '</button>').join('') + '</div>',
     foot: '<button class="btn" data-act="back">閉じる</button>', x: 'back' });
@@ -1529,28 +1637,30 @@ $('overlay').addEventListener('click', e => {
     case 'lessons': stack = []; show(showLessons); break;
     case 'lessonIntro': introId = v; stack = []; show(showLessonIntro); break;
     case 'lessonStart': startLesson(v); break;
-    case 'stageNew': stageNew(); break;
-    case 'stageNewForce': startStage(); break;
+    case 'stages': {
+      stack = []; if (S.mode === 'stage' && screen === 'game' && S.phase === 'play') saveRun();
+      if (S.mode === 'stage' && screen === 'game' && S.phase === 'clear') { afterClear(() => show(showStages)); break; }
+      closeOverlay(); show(showStages); break;
+    }
+    case 'selDiff': sel.diff = v === 'hard' ? 'hard' : 'normal'; refresh(); break;
+    case 'selCh': sel.ch = Math.max(0, Math.min(10, +v || 0)); refresh(); break;
+    case 'play': if (canPlay(+v, sel.diff)) startStage(+v, sel.diff); break;
+    case 'again': { const no = S.floor, d = S.diff; if (S.phase === 'clear') afterClear(() => startStage(no, d)); else startStage(no, d); break; }
+    case 'nextStage': { const no = S.floor + 1, d = S.diff; if (canPlay(no, d)) afterClear(() => startStage(no, d)); break; }
+    case 'skipStage': { // エンドレスで負けたとき: このステージを越えたことにして、次のステージへ(ステージ番号は戻らない)
+      if (!HH.isEndless(S.floor) || S.phase !== 'dead') break;
+      const no = S.floor, d = S.diff === 'hard' ? 'hard' : 'normal';
+      meta.endless[d] = Math.max(meta.endless[d] || 0, no); saveMeta(); clearRun();
+      track('endless_skip', { stage: no, diff: d });
+      startStage(no + 1, d); break;
+    }
     case 'stageContinue': continueStage(); break;
     case 'help': sub(showHelp); break;
     case 'settings': sub(showSettings); break;
     case 'tab': helpTab = v; $('overlay')._fn = null; refresh(); break; // タブを変えたら先頭から
     case 'back': back(); break;
     case 'resume': resumeGame(); break;
-    case 'toTitle': if (S.mode === 'stage' && screen === 'game') saveRun(); closeOverlay(); show(showTitle); break;
-    case 'buy': if (HH.buy(S, v)) { sfx.heal(); saveRun(); refresh(); } break;
-    case 'card': {
-      if (S.phase !== 'rest' || !S.offers.includes(v)) break;
-      const name = CARDS.find(c => c.id === v).name;
-      if (HH.takeCard(S, v)) { saveRun(); toast(name + ' を受け取った'); refresh(); break; }
-      goNextFloor(); break;
-    }
-    case 'nextFloor': if (S.phase === 'rest') goNextFloor(); break;
-    case 'retry': HH.retryFloor(S); ad.fail = null; saveRun(); closeOverlay(); enterFloor(); break;
-    case 'giveUp': sub(() => overlay('<h2>あきらめる？</h2><p class="lead">この冒険は終了します。</p><button class="btn main" data-act="giveUpForce">タイトルへ</button><button class="btn ghost" data-act="back">やめる</button>')); break;
-    case 'giveUpForce': recordBest(); clearRun(); closeOverlay(); show(showTitle); break;
-    case 'endless': S.endless = true; S.phase = 'rest'; saveRun(); show(showRest); break;
-    case 'finish': clearRun(); closeOverlay(); show(showTitle); break;
+    case 'toTitle': if (S.mode === 'stage' && screen === 'game' && S.phase !== 'clear') saveRun(); closeOverlay(); show(showTitle); break;
     case 'enemyOk': enemyQueue.shift(); if (enemyQueue.length) refresh(); else resumeGame(); break;
     case 'ad': requestAd(v); break;
     case 'toggle': {
@@ -1605,11 +1715,11 @@ document.addEventListener('dragstart', e => e.preventDefault());
 
 function boot() {
   buildIcons();
-  S = HH.newGame(1); // タイトルの背景用
+  S = HH.newStage(1, 'normal'); // タイトルの背景用
   layout(); show(showTitle);
   requestAnimationFrame(frame);
   post('appReady', {}); post('settings', { sleep: cfg.sleep });
-  track('user_props', { bestFloor: meta.best, clears: meta.clears });
+  track('user_props', { stars: HH.totalStars(prog('normal')), starsHard: HH.totalStars(prog('hard')) });
 }
 (document.fonts && document.fonts.load ? document.fonts.load('16px DotGothic16').catch(() => { }) : Promise.resolve()).then(boot);
-window.__game = { get S() { return S; }, set S(v) { S = v; }, playTurn, get busy() { return busy; }, meta, fileBgm, get AC() { return AC; }, startStage, enterFloor, saveRun };
+window.__game = { get S() { return S; }, set S(v) { S = v; }, get fx() { return fx; }, playTurn, get busy() { return busy; }, meta, fileBgm, get AC() { return AC; }, startStage, enterFloor, saveRun };

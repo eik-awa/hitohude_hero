@@ -3,37 +3,86 @@
 // 乱数は状態(S.seed)に持たせた疑似乱数を使う。同じ状態から同じ操作をすれば必ず同じ結果になるため、
 // 「アプリを終了して1手をやり直す」ことで盤面や祝福を引き直せない(セーブの整合性のため)。
 //
-// ローグライク: 地下100階(10階ごとに1章・章の最後にボス)をめざし、敵を倒して育ちながら潜る。100階の先は深淵(エンドレス)。
-// 敵の強さは balance.js(tools/balance.js がシミュレーションで割り出した表)に合わせる:
-//   ふつうの敵 = 1ターンに1.2体→0.9体倒せる強さ(線の長さは無制限・連撃あり) / ボス = ふつうの一筆で約4回(1ターンに4割まで) / 被ダメージ = 1階でHPの1〜3割・死ぬ率1.5%まで
+// ステージ制: 100ステージ(10ステージごとに1章・章の最後がボス)。1つのステージで完結し、勇者は育たない(強さはステージごとに決まっている)。
+// 盤面はステージ番号と難しさで決まる(乱数の種が固定)。同じ動きをすれば、補充されるマスまで毎回同じになる → 工夫して少ないターンでクリアすると星3。
+// 敵の強さ・勇者の強さ・星の基準ターンは balance.js(tools/balance.js がシミュレーションで割り出した表)に合わせる:
+//   ふつうの敵 = 1ターンに1.2体→0.9体倒せる強さ(線の長さは無制限・連撃あり) / ボス = ふつうの一筆で4〜5回(1ターンに4割まで)
+//   1回の挑戦で死ぬ率(難しさは DIFFS):
+//     ふつう = ふつうのステージ 0.2%→12%・ボス 1%→61%(深くなるほど) / むずかしい = ふつうのステージ 約3〜6割・ボス 約9割
 'use strict';
 (function (root) {
-const GW = 6, GH = 6, CH_LEN = 10, LAST_FLOOR = 100, SAVE_VERSION = 3, GUARD_MIN = 12;
+const GW = 6, GH = 6, CH_LEN = 10, LAST_FLOOR = 100, SAVE_VERSION = 4, GUARD_MIN = 12;
 
 const P = { // 調整したい数値はここに集める(敵の強さの表は balance.js)
-  heroHp: 20, heroAtk: 2, lvHp: 4, lvAtk: 1,
-  wSword: 38, wHeart: 12, wCoin: 14, wShield: 10, wSwordLuck: 8,
+  heroHp: 20, heroAtk: 2,
+  wSword: 38, wHeart: 12, wShield: 10, wSwordLuck: 8,
   maxLen: 0,          // 1回でなぞれるマス数(0 = 制限なし)。長い線の代わりに敵のHPを高くしてある
   comboStep: 0.25, comboMax: 3, // 連撃: 1本の線で倒すたびに剣の威力 ×1.25, ×1.5 …(最大×3)
   bossCap: 0.4,       // ボスは1ターンに最大HPの4割までしか削れない(連撃の勢いでも一発で倒せないように)
-  comboExp: 0.5, retryHeal: 0.6, endlessGrowth: 0.03,
-  expGrowth: 0.3, expBase: 4, expLin: 3, expSq: 0.25,
-  // 勇者の強さに合わせた敵の強さ(結構続けて強くなっても苦戦するように)。
-  // 平均的な勇者(BAL.expect = 自動プレイの中央値)より {剣} が強ければ敵のHPを、最大HPが多ければ敵の攻撃を上げる。
-  // 強くなったぶんが全部打ち消されないよう、比の adaptPow 乗だけ上げる(2倍強い → 敵は約1.8倍)
-  adaptPow: 0.85, adaptPowHp: 0.7, adaptMin: 0.85, adaptMax: 4,
-  // 手ごたえ(heat): 楽に階を突破し続けると上がり(敵のHP×(1+heat)・攻撃×(1+heat/2))、苦戦したりやられたりすると下がる
-  heatUp: 0.06, heatDown: 0.06, heatDeath: 0.15, heatMax: 1,
+  // 第1章(ステージ1〜9)の敵の強くなり方。1 = まっすぐ。小さいほど序盤から早く強くなる
+  introRamp: 1,
+  // エンドレス(ステージ101〜)。grow: 数字の伸び(勇者も敵も同じだけ。1ステージあたり) /
+  // relHp・relAtk: 敵だけの手ごわさの上がり幅(ゆっくり上がって頭打ち) / scale: 頭打ちまでの速さ(ステージ数) / bossAtk: エンドレスのボスの攻撃(第10章のボスの強さに対して)
+  endless: { grow: 0.02, relHp: 0.1, relAtk: 0.1, scale: 600, bossAtk: 0.9 },
+  // エンドレスの盤面づくり: 解けるか確かめる自動プレイの探す幅・試す回数(1つの盤面あたり)・作り直す盤面の数
+  solveWidth: 20, solveTries: 3, endlessTries: 12,
 };
-// 敵の強さの表。章ごとに [章の1階目, 章の9階目] の倍率(間は直線でつなぐ。ボスの階は9階目と同じ)。
-// tools/balance.js がシミュレーションの統計から割り出した値を balance.js に書き出す。無ければこの既定値を使う。
+// ---- 難しさ(ふつう / むずかしい)。同じ100ステージを、敵の強さを変えて遊ぶ(S.diff)。星も難しさごとに別 ----
+// 「むずかしい」は「ふつう」のステージ100(魔竜)をクリアすると選べる(app.js)。
+// 敵の強さの表は難しさごとに balance.js にある(tools/balance.js が割り出す。死ぬ率の目標は tools/balance.js の CURVES)。
+// P: ルールの数値のうち難しさで変わるもの / CURVE: 章ごとの値(左から第1章〜第10章)。手で細かく直してよい
+const DIFFS = {
+  normal: { name: 'ふつう',
+    // はじめの敵はそろって構える / ステージ1はやさしい導入。ステージ1の最初の敵は3体まで(1本目の線でノルマに届かないように)
+    P: { openCd: 99, firstFloorHp: 1, firstFloorEnemies: 3 },
+    CURVE: {
+      heart:  [12, 12, 11, 11, 10, 10, 9, 9, 8, 8],                  // ハートマスの出やすさ(剣マスは wSword)
+    } },
+  hard: { name: 'むずかしい',
+    // openCd: 階のはじめの敵は、攻撃までの残りターンを openCd〜最大 でばらす(すぐ動く敵もいる。ボスはそのまま)
+    // firstFloorHp: ステージ1の敵のHPにかける倍率(導入の最初のスライムだけは HP3 のまま)。ステージ1でも油断すると負けるように
+    P: { openCd: 2, firstFloorHp: 5, firstFloorEnemies: 99 },
+    CURVE: {
+      heart:  [12, 12, 11, 11, 10, 10, 9, 9, 8, 8],
+    } },
+};
+const diffOf = S => (S && S.diff === 'hard') ? 'hard' : 'normal';
+function dp(S) { return DIFFS[diffOf(S)].P; }
+function curve(key, f, S) { return DIFFS[diffOf(S)].CURVE[key][Math.min(9, chapterOf(f))]; }
+// 敵の強さの表(難しさごと)。tools/balance.js がシミュレーションの統計から割り出した値を balance.js に書き出す。無ければこの既定値を使う。
+// hp/atk: 章ごとに [章の1階目, 章の9階目] の倍率(間は直線でつなぐ。ボスの階は9階目と同じ) / atkF: 敵の攻撃の倍率を1階ごとに(1〜100階。あればこちらを使う)
+// boss: ボスのHP倍率 / bossAtk: ボスの階の敵(ボスとお供)の攻撃にかける倍率
+// kit: ステージごとの勇者の強さ(1〜100) / stars: ステージごとの [星3の上限ターン, 星2の上限ターン] / seedSalt: 盤面を引き直したステージの種のずらし
 const BAL_DEFAULT = {
-  hp: [[1,20.48],[15.69,44.96],[13.72,30.62],[34.78,67.22],[35.89,72.53],[42.48,74.61],[51.17,80.67],[45.05,69.2],[87.21,112.92],[66.29,103.71]],
-  atk: [[1,10.9],[14.72,13.02],[17.58,9.65],[13.03,16.15],[21.8,18.14],[24.49,15.38],[20.77,20.41],[27.55,23.52],[31.75,22.74],[30.7,24.72]],
-  boss: [0.56,0.36,0.94,0.57,0.76,0.64,0.71,0.92,0.6,0.73],
-  expect: {"atk":[[2,18],[22,30],[34,44],[48,62],[66,82],[89,104],[110,123],[129,145],[152,172],[176,193]],"hp":[[20,62],[70,96],[106,136],[144,186],[196,250],[262,296],[306,368],[386,428],[434,502],[520,572]]}, // 平均的な勇者の {剣}・最大HP(adaptFor の基準)
+  normal: {
+    hp: [[1,21.09],[12.3,46.6],[19.61,32.96],[47.76,78.22],[40.57,62.3],[45.98,79.36],[50.64,90.01],[43.8,81.53],[109.87,137.32],[81.48,116.07]],
+    atk: [[1,3.89],[25.34,9.76],[24.15,10.08],[34.28,15.1],[49.68,28.72],[62.63,20.08],[53.31,31.94],[60.71,48.07],[73.7,45.49],[66.63,62.62]],
+    atkF: [1,10.88,11.62,10.81,9.46,7.86,6.34,5.03,3.89,3.89,25.34,22.52,20,17.75,15.76,13.97,12.37,11.01,9.76,9.76,24.15,22.05,20.03,18.08,16.28,14.61,13.02,11.51,10.08,10.08,34.28,31,28.05,25.34,22.88,20.62,18.62,16.77,15.1,15.1,49.68,46.43,43.39,40.59,37.92,35.37,33.01,30.78,28.72,28.72,62.63,54.92,48,41.88,36.44,31.58,27.28,23.45,20.08,20.08,53.31,50.01,46.93,44.01,41.3,38.71,36.3,34.07,31.94,31.94,60.71,59.05,57.37,55.79,54.19,52.66,51.09,49.58,48.07,48.07,73.7,69.81,65.95,62.3,58.7,55.22,51.86,48.63,45.49,45.49,66.63,66.29,65.86,65.44,64.98,64.48,63.89,63.25,62.62,62.62],
+    boss: [0.49,0.34,1.01,0.62,0.91,0.78,1.08,1.19,0.81,1.08],
+    bossAtk: [3.59,1.65,1.79,1.63,1.38,2,1.68,1.1,1.46,1.23],
+    kit: [{"atk":2,"maxhp":20,"swordPow":1,"shieldPow":1,"heartPow":3,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":5,"maxhp":32,"swordPow":2,"shieldPow":2,"heartPow":6,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":8,"maxhp":36,"swordPow":2,"shieldPow":2,"heartPow":7,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":9,"maxhp":40,"swordPow":3,"shieldPow":3,"heartPow":8,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":11,"maxhp":46,"swordPow":3,"shieldPow":3,"heartPow":9,"refund":1,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":13,"maxhp":50,"swordPow":3,"shieldPow":3,"heartPow":10,"refund":1,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":15,"maxhp":54,"swordPow":4,"shieldPow":3,"heartPow":11,"refund":1,"vamp":2,"zanshin":0,"swordLuck":0},{"atk":16,"maxhp":58,"swordPow":5,"shieldPow":4,"heartPow":11,"refund":1,"vamp":2,"zanshin":0,"swordLuck":1},{"atk":18,"maxhp":62,"swordPow":5,"shieldPow":5,"heartPow":13,"refund":1,"vamp":2,"zanshin":0,"swordLuck":1},{"atk":19,"maxhp":66,"swordPow":5,"shieldPow":5,"heartPow":14,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":21,"maxhp":72,"swordPow":5,"shieldPow":5,"heartPow":15,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":22,"maxhp":74,"swordPow":6,"shieldPow":6,"heartPow":17,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":23,"maxhp":76,"swordPow":6,"shieldPow":6,"heartPow":18,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":24,"maxhp":80,"swordPow":6,"shieldPow":6,"heartPow":18,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":25,"maxhp":82,"swordPow":7,"shieldPow":6,"heartPow":19,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":26,"maxhp":86,"swordPow":7,"shieldPow":6,"heartPow":20,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":27,"maxhp":92,"swordPow":7,"shieldPow":6,"heartPow":21,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":29,"maxhp":94,"swordPow":7,"shieldPow":7,"heartPow":22,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":30,"maxhp":98,"swordPow":8,"shieldPow":8,"heartPow":23,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":32,"maxhp":100,"swordPow":8,"shieldPow":8,"heartPow":24,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":34,"maxhp":106,"swordPow":8,"shieldPow":8,"heartPow":25,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":34,"maxhp":110,"swordPow":8,"shieldPow":8,"heartPow":25,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":36,"maxhp":112,"swordPow":8,"shieldPow":8,"heartPow":27,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":37,"maxhp":116,"swordPow":8,"shieldPow":8,"heartPow":27,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":39,"maxhp":120,"swordPow":8,"shieldPow":8,"heartPow":28,"refund":3,"vamp":3,"zanshin":1,"swordLuck":2},{"atk":40,"maxhp":124,"swordPow":9,"shieldPow":9,"heartPow":28,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":42,"maxhp":130,"swordPow":9,"shieldPow":9,"heartPow":29,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":43,"maxhp":132,"swordPow":9,"shieldPow":9,"heartPow":30,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":44,"maxhp":136,"swordPow":9,"shieldPow":9,"heartPow":32,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":47,"maxhp":140,"swordPow":9,"shieldPow":9,"heartPow":33,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":50,"maxhp":148,"swordPow":9,"shieldPow":9,"heartPow":34,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":51,"maxhp":148,"swordPow":10,"shieldPow":9,"heartPow":35,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":53,"maxhp":154,"swordPow":10,"shieldPow":10,"heartPow":35,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":54,"maxhp":160,"swordPow":10,"shieldPow":10,"heartPow":36,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":56,"maxhp":166,"swordPow":11,"shieldPow":10,"heartPow":37,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":58,"maxhp":168,"swordPow":11,"shieldPow":11,"heartPow":38,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":59,"maxhp":172,"swordPow":11,"shieldPow":11,"heartPow":39,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":62,"maxhp":176,"swordPow":11,"shieldPow":11,"heartPow":40,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":64,"maxhp":182,"swordPow":11,"shieldPow":11,"heartPow":42,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":66,"maxhp":190,"swordPow":11,"shieldPow":11,"heartPow":43,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":68,"maxhp":194,"swordPow":12,"shieldPow":12,"heartPow":44,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":71,"maxhp":198,"swordPow":12,"shieldPow":12,"heartPow":46,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":72,"maxhp":204,"swordPow":12,"shieldPow":12,"heartPow":47,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":74,"maxhp":212,"swordPow":12,"shieldPow":12,"heartPow":49,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":76,"maxhp":214,"swordPow":12,"shieldPow":12,"heartPow":51,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":78,"maxhp":216,"swordPow":12,"shieldPow":12,"heartPow":51,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":79,"maxhp":230,"swordPow":12,"shieldPow":12,"heartPow":52,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":82,"maxhp":238,"swordPow":12,"shieldPow":12,"heartPow":53,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":83,"maxhp":242,"swordPow":12,"shieldPow":12,"heartPow":55,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":86,"maxhp":246,"swordPow":13,"shieldPow":13,"heartPow":56,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":91,"maxhp":260,"swordPow":13,"shieldPow":13,"heartPow":58,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":91,"maxhp":262,"swordPow":13,"shieldPow":13,"heartPow":58,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":93,"maxhp":262,"swordPow":13,"shieldPow":13,"heartPow":60,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":94,"maxhp":266,"swordPow":14,"shieldPow":13,"heartPow":60,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":98,"maxhp":268,"swordPow":14,"shieldPow":13,"heartPow":63,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":98,"maxhp":272,"swordPow":14,"shieldPow":13,"heartPow":63,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":101,"maxhp":274,"swordPow":14,"shieldPow":13,"heartPow":65,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":103,"maxhp":276,"swordPow":14,"shieldPow":14,"heartPow":67,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":105,"maxhp":282,"swordPow":14,"shieldPow":14,"heartPow":69,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":107,"maxhp":294,"swordPow":15,"shieldPow":14,"heartPow":71,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":115,"maxhp":302,"swordPow":15,"shieldPow":15,"heartPow":72,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":117,"maxhp":306,"swordPow":15,"shieldPow":15,"heartPow":72,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":119,"maxhp":308,"swordPow":15,"shieldPow":15,"heartPow":75,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":122,"maxhp":320,"swordPow":15,"shieldPow":15,"heartPow":76,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":122,"maxhp":326,"swordPow":15,"shieldPow":15,"heartPow":79,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":125,"maxhp":330,"swordPow":15,"shieldPow":15,"heartPow":80,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":126,"maxhp":340,"swordPow":15,"shieldPow":15,"heartPow":81,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":129,"maxhp":350,"swordPow":15,"shieldPow":15,"heartPow":82,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":130,"maxhp":360,"swordPow":15,"shieldPow":15,"heartPow":83,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":133,"maxhp":366,"swordPow":15,"shieldPow":15,"heartPow":85,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":136,"maxhp":370,"swordPow":16,"shieldPow":16,"heartPow":88,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":140,"maxhp":370,"swordPow":16,"shieldPow":16,"heartPow":89,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":141,"maxhp":374,"swordPow":16,"shieldPow":16,"heartPow":90,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":143,"maxhp":386,"swordPow":17,"shieldPow":16,"heartPow":92,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":145,"maxhp":398,"swordPow":17,"shieldPow":16,"heartPow":95,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":147,"maxhp":402,"swordPow":17,"shieldPow":17,"heartPow":95,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":148,"maxhp":410,"swordPow":17,"shieldPow":17,"heartPow":95,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":151,"maxhp":416,"swordPow":17,"shieldPow":17,"heartPow":98,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":154,"maxhp":426,"swordPow":17,"shieldPow":17,"heartPow":98,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":156,"maxhp":428,"swordPow":17,"shieldPow":17,"heartPow":99,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":161,"maxhp":436,"swordPow":17,"shieldPow":17,"heartPow":101,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":164,"maxhp":444,"swordPow":17,"shieldPow":17,"heartPow":102,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":165,"maxhp":456,"swordPow":17,"shieldPow":17,"heartPow":103,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":167,"maxhp":462,"swordPow":17,"shieldPow":17,"heartPow":107,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":169,"maxhp":474,"swordPow":18,"shieldPow":18,"heartPow":107,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":172,"maxhp":480,"swordPow":18,"shieldPow":18,"heartPow":113,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":175,"maxhp":488,"swordPow":18,"shieldPow":18,"heartPow":116,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":178,"maxhp":500,"swordPow":18,"shieldPow":18,"heartPow":118,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":182,"maxhp":506,"swordPow":18,"shieldPow":18,"heartPow":118,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":183,"maxhp":510,"swordPow":18,"shieldPow":18,"heartPow":118,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":189,"maxhp":528,"swordPow":18,"shieldPow":18,"heartPow":123,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":190,"maxhp":530,"swordPow":18,"shieldPow":18,"heartPow":124,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":193,"maxhp":540,"swordPow":19,"shieldPow":18,"heartPow":125,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":193,"maxhp":550,"swordPow":19,"shieldPow":18,"heartPow":125,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":196,"maxhp":556,"swordPow":19,"shieldPow":19,"heartPow":126,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":198,"maxhp":564,"swordPow":19,"shieldPow":19,"heartPow":127,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":200,"maxhp":566,"swordPow":19,"shieldPow":19,"heartPow":128,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":203,"maxhp":580,"swordPow":19,"shieldPow":19,"heartPow":131,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":205,"maxhp":592,"swordPow":20,"shieldPow":19,"heartPow":133,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":208,"maxhp":594,"swordPow":20,"shieldPow":20,"heartPow":135,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2}],
+    stars: [[3,4],[4,5],[4,5],[5,6],[5,6],[6,8],[7,9],[7,8],[7,9],[7,12],[4,5],[5,6],[4,5],[4,6],[5,7],[6,7],[7,8],[7,11],[6,7],[5,11],[4,5],[4,5],[4,5],[4,6],[5,6],[6,9],[5,6],[7,10],[7,10],[4,10],[4,5],[4,5],[4,6],[6,9],[4,6],[4,5],[7,9],[5,10],[5,9],[8,15],[4,6],[4,6],[4,5],[5,6],[4,7],[5,7],[5,8],[6,8],[6,12],[13,29],[4,5],[4,5],[4,5],[5,8],[6,10],[4,7],[6,9],[6,8],[8,13],[15,41],[6,8],[4,5],[5,6],[6,8],[6,7],[5,6],[7,10],[7,10],[7,9],[11,16],[5,6],[5,6],[5,7],[5,6],[5,7],[6,7],[7,10],[5,7],[8,14],[10,24],[4,6],[5,6],[5,8],[5,7],[5,6],[6,13],[4,7],[7,9],[6,9],[10,25],[6,7],[4,5],[5,8],[5,7],[7,11],[5,6],[4,6],[5,7],[7,15],[19,29]],
+    seedSalt: [0,51,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  },
+  hard: {
+    hp: [[2.19,25.16],[22.51,43.13],[19.15,28.33],[38.28,63.6],[30.04,66.99],[44.36,84.34],[61.34,103.94],[49.84,81.19],[102.25,127.23],[60.53,113.41]],
+    atk: [[9.89,28.01],[93.93,47.76],[77.43,36.5],[123.77,35.55],[149.62,74],[108.1,76.11],[157.18,68.3],[132.53,74.63],[99.97,59.85],[132.85,72.79]],
+    atkF: [9.89,16.16,28.78,18.96,27.42,28.9,18.52,23.04,28.01,28.01,93.93,52.97,106.54,34.98,57.15,38.36,19.37,38.35,47.76,47.76,77.43,69.99,94.23,40.8,144.77,51.07,45.16,33.93,36.5,36.5,123.77,51.04,158.81,106.47,71.33,80.97,39.95,43.94,35.55,35.55,149.62,405.43,102.48,83.76,81.1,85.28,42.01,268.64,74,74,108.1,141.62,102.92,84.87,40.16,86.62,44.95,45.14,76.11,76.11,157.18,97.99,92.92,83.06,59.86,77.65,99.2,40.29,68.3,68.3,132.53,217.62,119.05,73.1,132.17,92.18,62.84,100.82,74.63,74.63,84.97,81.6,135.74,98.08,145.83,96.82,113.17,54.06,50.87,50.87,132.85,207.17,121.41,63.71,74.58,83.97,98.59,88.12,72.79,72.79],
+    boss: [0.48,0.32,1.25,0.69,1,0.98,0.82,0.99,1.16,1.08],
+    bossAtk: [0.88,0.74,0.97,1.64,0.66,0.76,1.02,0.85,1.35,1.17],
+    kit: [{"atk":2,"maxhp":20,"swordPow":1,"shieldPow":1,"heartPow":3,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":5,"maxhp":24,"swordPow":1,"shieldPow":1,"heartPow":4,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":7,"maxhp":32,"swordPow":2,"shieldPow":2,"heartPow":5,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":9,"maxhp":36,"swordPow":2,"shieldPow":2,"heartPow":7,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":11,"maxhp":46,"swordPow":3,"shieldPow":3,"heartPow":8,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":13,"maxhp":50,"swordPow":4,"shieldPow":3,"heartPow":9,"refund":0,"vamp":0,"zanshin":0,"swordLuck":0},{"atk":14,"maxhp":50,"swordPow":4,"shieldPow":3,"heartPow":10,"refund":0,"vamp":2,"zanshin":0,"swordLuck":0},{"atk":16,"maxhp":54,"swordPow":4,"shieldPow":4,"heartPow":12,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":18,"maxhp":58,"swordPow":5,"shieldPow":4,"heartPow":13,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":20,"maxhp":68,"swordPow":5,"shieldPow":5,"heartPow":14,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":22,"maxhp":72,"swordPow":5,"shieldPow":5,"heartPow":15,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":22,"maxhp":72,"swordPow":5,"shieldPow":5,"heartPow":16,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":24,"maxhp":78,"swordPow":6,"shieldPow":6,"heartPow":16,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":25,"maxhp":82,"swordPow":7,"shieldPow":6,"heartPow":17,"refund":1,"vamp":2,"zanshin":1,"swordLuck":1},{"atk":26,"maxhp":86,"swordPow":7,"shieldPow":6,"heartPow":19,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":26,"maxhp":88,"swordPow":7,"shieldPow":6,"heartPow":20,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":28,"maxhp":92,"swordPow":7,"shieldPow":6,"heartPow":20,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":29,"maxhp":98,"swordPow":7,"shieldPow":7,"heartPow":21,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":30,"maxhp":102,"swordPow":8,"shieldPow":7,"heartPow":22,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":30,"maxhp":108,"swordPow":8,"shieldPow":8,"heartPow":22,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":33,"maxhp":114,"swordPow":8,"shieldPow":8,"heartPow":24,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":34,"maxhp":120,"swordPow":8,"shieldPow":8,"heartPow":24,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":35,"maxhp":124,"swordPow":8,"shieldPow":8,"heartPow":25,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":37,"maxhp":128,"swordPow":8,"shieldPow":8,"heartPow":26,"refund":1,"vamp":2,"zanshin":1,"swordLuck":2},{"atk":38,"maxhp":130,"swordPow":9,"shieldPow":9,"heartPow":28,"refund":3,"vamp":3,"zanshin":1,"swordLuck":2},{"atk":40,"maxhp":134,"swordPow":9,"shieldPow":9,"heartPow":28,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":41,"maxhp":138,"swordPow":9,"shieldPow":9,"heartPow":29,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":42,"maxhp":142,"swordPow":9,"shieldPow":9,"heartPow":30,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":44,"maxhp":146,"swordPow":9,"shieldPow":9,"heartPow":31,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":45,"maxhp":148,"swordPow":9,"shieldPow":9,"heartPow":31,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":50,"maxhp":160,"swordPow":9,"shieldPow":9,"heartPow":34,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":52,"maxhp":160,"swordPow":10,"shieldPow":9,"heartPow":35,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":54,"maxhp":168,"swordPow":10,"shieldPow":10,"heartPow":35,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":55,"maxhp":170,"swordPow":11,"shieldPow":10,"heartPow":36,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":56,"maxhp":172,"swordPow":11,"shieldPow":10,"heartPow":36,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":58,"maxhp":176,"swordPow":11,"shieldPow":10,"heartPow":38,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":60,"maxhp":184,"swordPow":11,"shieldPow":11,"heartPow":38,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":61,"maxhp":186,"swordPow":11,"shieldPow":11,"heartPow":42,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":64,"maxhp":190,"swordPow":11,"shieldPow":11,"heartPow":42,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":65,"maxhp":198,"swordPow":11,"shieldPow":11,"heartPow":43,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":69,"maxhp":204,"swordPow":12,"shieldPow":12,"heartPow":44,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":69,"maxhp":214,"swordPow":12,"shieldPow":12,"heartPow":45,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":71,"maxhp":222,"swordPow":12,"shieldPow":12,"heartPow":48,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":73,"maxhp":226,"swordPow":12,"shieldPow":12,"heartPow":49,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":73,"maxhp":232,"swordPow":12,"shieldPow":12,"heartPow":51,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":75,"maxhp":238,"swordPow":12,"shieldPow":12,"heartPow":52,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":79,"maxhp":244,"swordPow":12,"shieldPow":12,"heartPow":52,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":81,"maxhp":248,"swordPow":13,"shieldPow":13,"heartPow":55,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":82,"maxhp":254,"swordPow":13,"shieldPow":13,"heartPow":56,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":84,"maxhp":262,"swordPow":13,"shieldPow":13,"heartPow":57,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":89,"maxhp":276,"swordPow":13,"shieldPow":13,"heartPow":61,"refund":3,"vamp":6,"zanshin":1,"swordLuck":2},{"atk":91,"maxhp":278,"swordPow":13,"shieldPow":13,"heartPow":61,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":92,"maxhp":280,"swordPow":14,"shieldPow":13,"heartPow":62,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":94,"maxhp":284,"swordPow":14,"shieldPow":14,"heartPow":62,"refund":3,"vamp":7,"zanshin":1,"swordLuck":2},{"atk":94,"maxhp":288,"swordPow":14,"shieldPow":14,"heartPow":63,"refund":4,"vamp":9,"zanshin":1,"swordLuck":2},{"atk":94,"maxhp":290,"swordPow":14,"shieldPow":14,"heartPow":63,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":97,"maxhp":298,"swordPow":14,"shieldPow":14,"heartPow":67,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":99,"maxhp":300,"swordPow":15,"shieldPow":14,"heartPow":68,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":102,"maxhp":304,"swordPow":15,"shieldPow":15,"heartPow":68,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":104,"maxhp":308,"swordPow":15,"shieldPow":15,"heartPow":69,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":113,"maxhp":318,"swordPow":15,"shieldPow":15,"heartPow":71,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":114,"maxhp":326,"swordPow":15,"shieldPow":15,"heartPow":72,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":117,"maxhp":326,"swordPow":15,"shieldPow":15,"heartPow":74,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":119,"maxhp":332,"swordPow":15,"shieldPow":15,"heartPow":76,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":121,"maxhp":338,"swordPow":15,"shieldPow":15,"heartPow":77,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":124,"maxhp":344,"swordPow":15,"shieldPow":15,"heartPow":78,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":124,"maxhp":354,"swordPow":16,"shieldPow":16,"heartPow":78,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":125,"maxhp":356,"swordPow":16,"shieldPow":16,"heartPow":79,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":127,"maxhp":362,"swordPow":16,"shieldPow":16,"heartPow":83,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":129,"maxhp":376,"swordPow":16,"shieldPow":16,"heartPow":85,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":133,"maxhp":380,"swordPow":16,"shieldPow":16,"heartPow":86,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":136,"maxhp":388,"swordPow":16,"shieldPow":16,"heartPow":89,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":138,"maxhp":392,"swordPow":16,"shieldPow":16,"heartPow":92,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":139,"maxhp":392,"swordPow":17,"shieldPow":16,"heartPow":95,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":141,"maxhp":402,"swordPow":17,"shieldPow":16,"heartPow":96,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":142,"maxhp":420,"swordPow":17,"shieldPow":17,"heartPow":96,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":143,"maxhp":424,"swordPow":17,"shieldPow":17,"heartPow":96,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":146,"maxhp":424,"swordPow":17,"shieldPow":17,"heartPow":98,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":147,"maxhp":444,"swordPow":17,"shieldPow":17,"heartPow":102,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":150,"maxhp":446,"swordPow":17,"shieldPow":17,"heartPow":105,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":158,"maxhp":456,"swordPow":18,"shieldPow":18,"heartPow":107,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":160,"maxhp":456,"swordPow":18,"shieldPow":18,"heartPow":108,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":164,"maxhp":464,"swordPow":18,"shieldPow":18,"heartPow":109,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":164,"maxhp":478,"swordPow":18,"shieldPow":18,"heartPow":109,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":169,"maxhp":486,"swordPow":18,"shieldPow":18,"heartPow":110,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":171,"maxhp":496,"swordPow":18,"shieldPow":18,"heartPow":111,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":175,"maxhp":512,"swordPow":18,"shieldPow":18,"heartPow":117,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":178,"maxhp":522,"swordPow":18,"shieldPow":18,"heartPow":117,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":179,"maxhp":526,"swordPow":18,"shieldPow":18,"heartPow":118,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":180,"maxhp":526,"swordPow":18,"shieldPow":18,"heartPow":120,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":186,"maxhp":544,"swordPow":18,"shieldPow":18,"heartPow":126,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":187,"maxhp":548,"swordPow":18,"shieldPow":18,"heartPow":127,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":187,"maxhp":562,"swordPow":19,"shieldPow":19,"heartPow":128,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":190,"maxhp":572,"swordPow":19,"shieldPow":19,"heartPow":128,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":194,"maxhp":572,"swordPow":20,"shieldPow":19,"heartPow":132,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":197,"maxhp":578,"swordPow":20,"shieldPow":20,"heartPow":132,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":197,"maxhp":598,"swordPow":20,"shieldPow":20,"heartPow":132,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":200,"maxhp":606,"swordPow":20,"shieldPow":20,"heartPow":133,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":203,"maxhp":610,"swordPow":20,"shieldPow":20,"heartPow":133,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2},{"atk":205,"maxhp":628,"swordPow":20,"shieldPow":20,"heartPow":141,"refund":6,"vamp":13,"zanshin":1,"swordLuck":2}],
+    stars: [[11,13],[6,7],[5,6],[7,8],[6,7],[6,7],[8,9],[9,12],[9,14],[7,9],[4,5],[4,5],[4,5],[5,6],[5,6],[5,7],[7,11],[6,7],[7,9],[9,12],[4,5],[5,6],[4,5],[6,7],[4,5],[4,6],[5,6],[5,9],[6,10],[7,21],[4,5],[4,5],[5,6],[4,5],[5,6],[5,6],[6,9],[5,8],[5,7],[7,15],[4,5],[4,5],[4,6],[4,6],[5,7],[5,6],[7,16],[4,5],[5,6],[14,28],[5,6],[4,5],[5,6],[5,6],[6,8],[4,6],[6,8],[8,12],[7,10],[51,83],[4,5],[4,5],[5,6],[5,6],[5,12],[5,7],[5,6],[6,11],[6,7],[24,25],[4,7],[5,6],[5,6],[6,7],[6,7],[6,7],[7,9],[6,7],[10,13],[10,12],[5,7],[6,7],[4,5],[4,5],[4,5],[5,9],[4,5],[6,11],[5,8],[17,62],[4,5],[4,5],[6,8],[9,12],[4,6],[6,7],[4,5],[5,6],[7,16],[15,34]],
+    seedSalt: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,21,0,0,0,0,0,62,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+  },
 };
-const BAL = Object.assign({}, BAL_DEFAULT, root.BALANCE && Array.isArray(root.BALANCE.hp && root.BALANCE.hp[0]) ? root.BALANCE : {}); // 形の違う古い表は使わない
+const okBal = b => b && Array.isArray(b.hp && b.hp[0]); // 形の違う古い表は使わない
+const BALS = {};
+for (const k of ['normal', 'hard']) {
+  const src = root.BALANCE && (okBal(root.BALANCE[k]) ? root.BALANCE[k] : k === 'normal' && okBal(root.BALANCE) ? root.BALANCE : null);
+  BALS[k] = Object.assign({ bossAtk: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1] }, BAL_DEFAULT[k], src || {});
+}
+const balOf = S => BALS[diffOf(S)];
+const BAL = BALS.normal; // 画面の飾り(タイトルの背景など)用
 
 // ---- 敵の種類(数値は地下1階相当。実際は階に応じて強くなる) ----
 // armor: {剣}がこの値に届かないと触れない / ghost: その線で先に1体倒していないと触れない(赤く光る攻撃直前は触れる)
@@ -81,74 +130,39 @@ const CHAPTERS = [
   { name: '灼熱の底', star: 'fire', boss: 'ifrit', enemies: { fire: 4, bomb: 2, beetle: 2, shaman: 1.5, golem: 1.5, bat: 2 }, hint: '剣を灰にされる前に使い切ろう' },
   { name: '竜の巣', star: 'drake', boss: 'dragon', enemies: { drake: 4, fire: 2, ghost: 2, golem: 2, shaman: 1.5, beetle: 1.5, bomb: 1.5 }, hint: '地下100階に魔竜が待つ' },
 ];
-const ENDLESS = { name: '深淵', enemies: { slime: 1, bat: 1.5, skel: 1.5, bomb: 1.5, beetle: 1.5, ghost: 1.5, golem: 1.5, shaman: 1.5, fire: 1.5, drake: 2 }, hint: 'どこまで潜れるか' };
 
-// 祝福(休憩所で1つ選ぶ強化)。数値と取れる回数(max)は章(T = 1〜10、深淵ではさらに上)に合わせて増える。
-// 剣・命・癒は何度でも取れる(候補が3つ未満にならないように)。
-const CARDS = [
-  { id: 'atk', ch: '剣', name: '剣の指輪', max: Infinity, desc: T => '{剣} +' + atkGain(T), apply: (h, T) => { h.atk += atkGain(T); } },
-  { id: 'sharp', ch: '研', name: '研ぎ石', max: T => 1 + Math.floor(T / 2), desc: T => '剣マスの数値 +1', apply: h => { h.swordPow += 1; } },
-  { id: 'life', ch: '命', name: '命の器', max: Infinity, desc: T => '最大HP +' + (4 + 2 * T) + '・全回復', apply: (h, T) => { h.maxhp += 4 + 2 * T; h.hp = h.maxhp; } },
-  { id: 'heal', ch: '癒', name: '癒しの心得', max: Infinity, desc: T => 'ハートの回復 +' + (T + 1), apply: (h, T) => { h.heartPow += T + 1; } },
-  { id: 'wall', ch: '壁', name: '鉄壁', max: T => 1 + Math.floor(T / 2), desc: T => '盾マスの{盾} +1', apply: h => { h.shieldPow += 1; } },
-  { id: 'chain', ch: '連', name: '連撃の極意', max: T => Math.min(3, 1 + Math.floor(T / 3)), desc: T => '倒すたび {剣} +' + Math.ceil(T / 2), apply: (h, T) => { h.refund += Math.ceil(T / 2); } },
-  { id: 'vamp', ch: '吸', name: '吸魂', max: T => Math.min(3, 1 + Math.floor(T / 3)), desc: T => '倒すたび HP +' + (T + 1), apply: (h, T) => { h.vamp += T + 1; } },
-  { id: 'zan', ch: '残', name: '残心', max: 1, desc: T => '余った{剣}の半分が{盾}に', apply: h => { h.zanshin = 1; } },
-  { id: 'luck', ch: '運', name: '剣の導き', max: 2, desc: T => '剣マスが出やすくなる', apply: h => { h.swordLuck++; } },
-  { id: 'gold', ch: '商', name: '商才', max: 3, desc: T => 'コイン +' + T + 'G', apply: h => { h.coinPow++; } },
-];
-function atkGain(T) { return 1 + Math.floor(T / 4); }
-
-// 冒険の既定ルール。レッスンはこれを部分的に上書きする。
+// ステージの既定ルール。レッスンはこれを部分的に上書きする。
 const STAGE_RULES = { enemyAct: true, refill: true, refillEnemies: true, stairs: true, walkEmpty: false, maxLen: P.maxLen };
 
-function chapterOf(f) { return Math.floor((Math.max(1, f) - 1) / CH_LEN); }   // 0〜9、10以上は深淵
-function tierOf(f) { return chapterOf(f) + 1; }
-function chapterInfo(f) { const c = chapterOf(f); return c < CHAPTERS.length ? CHAPTERS[c] : ENDLESS; }
+function chapterOf(f) { return Math.min(9, Math.floor((Math.max(1, f) - 1) / CH_LEN)); }   // 0〜9(エンドレスは第10章の形をくり返す)
+function chapterInfo(f) { return isEndless(f) ? ENDLESS : CHAPTERS[chapterOf(f)]; }
+// ---- エンドレス(ステージ101〜): 挑戦のたびにランダムな盤面。全部の章の敵が混ざり、10ステージごとのボスは10体が順にめぐる ----
+// 敵と勇者の数字は endGrow だけ伸ばし(どちらも同じ)、敵だけ endRel だけ手ごわくする(ゆっくり上がって頭打ち。1500を越えても勝てないほどにはならない)
+const ENDLESS = { name: '果てなき深淵', enemies: { slime: 1, bat: 1.5, skel: 1.5, bomb: 1.5, beetle: 1.5, ghost: 1.5, golem: 1.5, shaman: 1.5, fire: 1.5, drake: 2 }, hint: 'どこまで行けるか。盤面は挑戦のたびに変わる' };
+function isEndless(f) { return f > LAST_FLOOR; }
+function endGrow(f) { return isEndless(f) ? 1 + (f - LAST_FLOOR) * P.endless.grow : 1; }
+function endRel(f, k) { return isEndless(f) ? 1 + P.endless[k] * (1 - Math.exp(-(f - LAST_FLOOR) / P.endless.scale)) : 1; }
+function baseFloor(f) { return isEndless(f) ? 9 * CH_LEN + floorInChapter(f) + 1 : f; } // 表を引くときの代わりのステージ(第10章の同じ位置)
 function isBossFloor(f) { return f % CH_LEN === 0; }
 function floorInChapter(f) { return (f - 1) % CH_LEN; }
 function quotaFor(f) { return 5 + Math.floor(floorInChapter(f) / 3); }         // 5,5,5,6,6,6,7,7,7
-function expNext(lv) { return Math.round(P.expBase + P.expLin * lv + P.expSq * lv * lv); }
-function table(arr, f) { // 章ごとの [1階目, 9階目] を直線でつなぐ。100階より先は少しずつ伸ばす
-  if (f > LAST_FLOOR) return arr[9][1] * (1 + (f - LAST_FLOOR) * P.endlessGrowth);
+function table(arr, f, ramp) { // 章ごとの [1階目, 9階目] を直線でつなぐ(ramp: 敵の表は第1章だけ introRamp のカーブ)
   const [a, b] = arr[chapterOf(f)], i = Math.min(8, floorInChapter(f));
-  return a + (b - a) * i / 8;
+  return a + (b - a) * rampT(i / 8, ramp && chapterOf(f) === 0);
 }
-function hpMul(f) { return table(BAL.hp, f); }
-// 平均的な勇者の {剣}・最大HP(その階に来たとき)。100階より先はゆるやかに伸ばす
-function expectAt(arr, f) { return f > LAST_FLOOR ? arr[9][1] * (1 + (f - LAST_FLOOR) * 0.016) : table(arr, f); }
-// この階の敵の強さ補正。階に入ったときに決める(階の途中では変わらない)
-function adaptFor(S) {
-  const one = { hp: 1, atk: 1, armor: 1, heat: 0 };
-  if (S.mode !== 'stage' || !BAL.expect) return one;
-  const h = S.hero, f = S.floor, cl = v => Math.min(P.adaptMax, Math.max(P.adaptMin, v));
-  const pr = Math.pow(cl(h.atk / expectAt(BAL.expect.atk, f)), P.adaptPow), hr = Math.pow(cl(h.maxhp / expectAt(BAL.expect.hp, f)), P.adaptPowHp);
-  const heat = S.heat || 0;
-  return { hp: pr * (1 + heat), atk: hr * (1 + heat / 2), armor: pr, heat };
-}
-// 階段が出るまでの目安のターン数(ふつうの人が1ターンに1.2体→0.9体倒す前提。tools/balance.js の目標と同じ)
-function expectTurns(f) { const c = Math.min(9, chapterOf(f)), i = Math.min(8, floorInChapter(f)); return quotaFor(f) / ((1.2 - 0.3 * c / 9) * (1.1 - 0.2 * i / 8)); }
-// 階を突破したときに手ごたえを見直す: 目安より速く、あまり傷つかずに突破したら上げる。手間取ったら下げる
-function updateHeat(S) {
-  if (S.mode !== 'stage' || isBossFloor(S.floor) || !S.fTurns) return;
-  const fast = expectTurns(S.floor) / S.fTurns, hurt = (S.fDmg || 0) / S.hero.maxhp;
-  let d = 0;
-  if (fast >= 1.25 && hurt <= 0.3) d = P.heatUp; else if (fast < 0.9 || hurt > 0.5) d = -P.heatDown;
-  S.heat = Math.min(P.heatMax, Math.max(0, (S.heat || 0) + d));
-}
+function rampT(t, on) { return on ? Math.pow(t, P.introRamp) : t; }
+function hpMul(f, S) { return table(balOf(S).hp, f, true) * endGrow(f) * endRel(f, 'relHp'); }
 // 連撃の倍率(その線で、すでに倒した数 k)。{剣}×倍率 が実際の威力になる
 function comboMul(k) { return Math.min(P.comboMax, 1 + P.comboStep * k); }
 // このターンにボスへ与えられる残りのダメージ(ボス以外は制限なし)
 function capLeft(e, dealt) { return e.boss ? Math.max(0, Math.ceil(e.maxhp * P.bossCap) - (dealt || 0)) : Infinity; }
-// 鎧は勇者の{剣}で届く高さにする。深淵ではHPほど速く伸ばさない(伸ばすと誰も触れなくなる)
-function armorMul(f) { return f > LAST_FLOOR ? BAL.hp[9][1] * (1 + (f - LAST_FLOOR) * P.endlessGrowth / 3) : hpMul(f); }
-function atkMul(f) { return table(BAL.atk, f); }
-function bossMul(f) { const c = chapterOf(f); return BAL.boss[Math.min(c, BAL.boss.length - 1)] || 1; }
+// 鎧は勇者の{剣}で届く高さにする
+function armorMul(f, S) { return hpMul(f, S); }
+// 敵の攻撃の倍率。1〜100階は1階ごとの表(atkF。ボスの階は9階目と同じ)、なければ章ごとの2点の表
+function atkMul(f, S) { const B = balOf(S); return (B.atkF ? B.atkF[baseFloor(f) - 1] : table(B.atk, f, true)) * endGrow(f) * endRel(f, 'relAtk'); }
+function bossMul(f, S) { const B = balOf(S), c = chapterOf(f); return B.boss[Math.min(c, B.boss.length - 1)] || 1; }
 function guardMax(h) { return Math.max(GUARD_MIN, Math.floor(h.maxhp / 2)); }
-function coinValue(S) { return S.hero.coinPow * (S.mode === 'stage' ? tierOf(S.floor) : 1); }
-function potionCost(S) { return 5 * tierOf(S.floor); }
-function smithCost(S) { return (10 + 6 * S.hero.smith) * tierOf(S.floor); }
-function smithGain(S) { return 1 + Math.floor(tierOf(S.floor) / 3); }
+function coinValue(S) { return S.hero.coinPow; } // コインはレッスンにだけ出る
 
 // ---- 疑似乱数(mulberry32)。状態は S.seed(32bit整数)----
 function rnd(S) {
@@ -164,27 +178,112 @@ function pickWeighted(S, w) {
   for (const k in w) { if (r < w[k]) return k; r -= w[k]; }
   return Object.keys(w)[0];
 }
-function newSeed() { return (Math.random() * 4294967296) | 0; }
+function newSeed() { return (Math.random() * 4294967296) | 0; } // レッスン用
+// ステージの乱数の種。ステージ番号と難しさで決まる(毎回同じ盤面)
+// seedSalt(balance.js)で、ステージごとに盤面を引き直せる(1本の線で倒し切れてしまう盤面などを避けるため。tools/balance.js reseed)
+function stageSeed(no, diff) {
+  const salt = ((BALS[diff === 'hard' ? 'hard' : 'normal'].seedSalt || [])[no - 1]) | 0;
+  return (Math.imul(no, 2654435761) ^ (diff === 'hard' ? 0x5bd1e995 : 0x27d4eb2f) ^ Math.imul(salt, 0x9e3779b1)) | 0;
+}
 
 function newHero() {
-  return { x: 2, y: 4, hp: P.heroHp, maxhp: P.heroHp, atk: P.heroAtk, lv: 1, exp: 0, next: expNext(1), gold: 0, guard: 0,
-    swordPow: 1, heartPow: 3, coinPow: 1, shieldPow: 1, refund: 0, vamp: 0, zanshin: 0, swordLuck: 0, smith: 0, cards: {} };
+  return { x: 2, y: 4, hp: P.heroHp, maxhp: P.heroHp, atk: P.heroAtk, guard: 0, gold: 0,
+    swordPow: 1, heartPow: 3, coinPow: 1, shieldPow: 1, refund: 0, vamp: 0, zanshin: 0, swordLuck: 0 };
 }
-// レベルアップ: 毎回 {剣}+1・最大HP+4・ハート+1、3レベルごとに 剣マス+1・盾マス+1
-function levelUp(h) {
-  h.lv++; h.next = expNext(h.lv); h.maxhp += P.lvHp; h.atk += P.lvAtk; h.heartPow += 1; h.hp = h.maxhp;
-  const big = h.lv % 3 === 0;
-  if (big) { h.swordPow++; h.shieldPow++; }
-  return big;
+// そのステージの勇者(育たない。強さは balance.js の kit。HPは満タンから)
+const KIT_KEYS = ['atk', 'maxhp', 'swordPow', 'shieldPow', 'heartPow', 'refund', 'vamp', 'zanshin', 'swordLuck'];
+const GROW_KEYS = ['atk', 'maxhp', 'swordPow', 'shieldPow', 'heartPow', 'refund', 'vamp']; // エンドレスで敵と同じだけ伸ばす数字
+function heroFor(no, diff) {
+  const h = newHero(), k = (BALS[diff === 'hard' ? 'hard' : 'normal'].kit || [])[baseFloor(no) - 1];
+  if (k) for (const key of KIT_KEYS) if (k[key] != null) h[key] = k[key];
+  if (isEndless(no)) for (const key of GROW_KEYS) if (h[key]) h[key] = Math.round(h[key] * endGrow(no));
+  h.hp = h.maxhp;
+  return h;
+}
+// ステージを始める(やり直しも同じ: 毎回まったく同じ盤面から)
+function buildStage(no, diff, sd) {
+  const S = { mode: 'stage', v: SAVE_VERSION, diff, seed: sd, rules: Object.assign({}, STAGE_RULES),
+    hero: heroFor(no, diff), floor: 0, grid: [], kills: 0, quota: 0, stairs: false, bossDead: false, overtime: 0, turn: 0,
+    phase: 'play', reviveUsed: false, result: null, tut: null, stats: { kills: 0, bestCombo: 0, turns: 0 } };
+  startFloor(S, no);
+  return S;
+}
+// エンドレス(ステージ101〜)は、seed を渡さなければ挑戦のたびにランダムな盤面になる。
+// そのときは「クリアできると確かめた盤面」だけを出す(solvable で最後まで遊んでみて、クリアできなければ別の種で作り直す)。
+// seed を渡したとき(セーブの続き・シミュレーション)は、その盤面をそのまま作る
+function newStage(no, diff, seed) {
+  diff = diff === 'hard' ? 'hard' : 'normal'; no = Math.max(1, no | 0);
+  if (!isEndless(no)) return buildStage(no, diff, stageSeed(no, diff));
+  if (seed != null) return buildStage(no, diff, seed | 0);
+  const base = newSeed();
+  let S = null;
+  for (let k = 0; k < P.endlessTries; k++) {
+    S = buildStage(no, diff, (base + Math.imul(k, 0x9e3779b1)) | 0);
+    if (solvable(S)) return S;
+  }
+  return S; // まれに見つからなければ最後の盤面(ふつうは1〜2回で見つかる)
 }
 
-function newGame(seed) {
-  const S = { mode: 'stage', v: SAVE_VERSION, seed: seed == null ? newSeed() : seed, rules: Object.assign({}, STAGE_RULES),
-    hero: newHero(), floor: 0, grid: [], kills: 0, quota: 0, stairs: false, bossDead: false, overtime: 0, turn: 0,
-    phase: 'play', endless: false, offers: [], extraPick: 0, blessingAdUsed: false, reviveFloor: 0,
-    tut: null, stats: { kills: 0, bestCombo: 0, turns: 0 }, checkpoint: null };
-  startFloor(S, 1);
-  return S;
+// ---- 解けるかの確認(上手な自動プレイ。tools/stage_sim.js の skilled と同じ考え方) ----
+// 盤面と同じ乱数のまま、自動プレイで最後まで遊んでみる。クリアできれば、その手順どおりに遊べば必ず勝てる(= 解ける盤面)。
+// 1回目はいつもいちばん良い線、2回目以降はときどき2番手の線も選んで、別の道すじも試す。
+function botScore(S, p, R) {
+  const h = S.hero; let sc = 0;
+  for (const key in R.marks) { if (R.marks[key] !== 'kill') continue; const [x, y] = key.split(',').map(Number); sc += S.grid[y][x].boss ? 400 : 40 + (S.stairs ? 0 : 10); }
+  if (R.bump && R.bump.dmg) { const e = S.grid[R.bump.y][R.bump.x]; sc += (e.boss ? 160 : 25) * R.bump.dmg / e.maxhp; }
+  if (R.taken >= h.hp) sc -= 1e5;
+  sc -= 70 * R.taken / h.hp;
+  sc += 40 * Math.min(R.heal, h.maxhp - h.hp) / h.maxhp;
+  if (!R.incoming) sc += 0.5 * R.guardGain;
+  if (R.stairs) sc += 130 + 25 * S.overtime + (h.hp < h.maxhp * 0.4 ? 60 : 0);
+  return sc - p.length * 0.05;
+}
+function botCandidates(S, width) { // 点の高い順に、終点のちがう線を最大4本
+  const h = S.hero, out = []; let layer = [[]];
+  for (let d = 0; d < 22 && layer.length; d++) {
+    const next = [];
+    for (const pth of layer) {
+      const last = pth.length ? pth[pth.length - 1] : [h.x, h.y];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const x = last[0] + dx, y = last[1] + dy;
+        if (!canAdd(S, pth, x, y)) continue;
+        const p = pth.concat([[x, y]]), R = sim(S, p), sc = botScore(S, p, R);
+        out.push({ p, sc });
+        if (!R.ended) next.push({ p, k: sc + R.pool * 4 });
+      }
+    }
+    next.sort((a, b) => b.k - a.k); layer = next.slice(0, width).map(o => o.p);
+  }
+  if (out.length) out.push({ p: [], sc: botScore(S, [], sim(S, [])) + 20 }); // 力をためる
+  out.sort((a, b) => b.sc - a.sc);
+  const seen = new Set(), res = [];
+  for (const o of out) { const end = o.p[o.p.length - 1] + ''; if (seen.has(end)) continue; seen.add(end); res.push(o.p); if (res.length >= 4) break; }
+  if (!res.length) res.push([]);
+  return res;
+}
+function solvable(S0, tries = P.solveTries) {
+  for (let t = 0; t < tries; t++) {
+    const S = JSON.parse(JSON.stringify(S0)); S.rules = Object.assign({}, STAGE_RULES);
+    for (let n = 0; S.phase === 'play' && n < 80; n++) {
+      const c = botCandidates(S, P.solveWidth), i = t && ((n * 7 + t * 3) % 4 === 0) ? 1 : 0; // 2回目以降はときどき2番手
+      for (const _ of turn(S, c[Math.min(i, c.length - 1)])) { }
+    }
+    if (S.phase === 'clear') return true;
+  }
+  return false;
+}
+// ---- 星: クリアしたターン数で決まる。[星3の上限, 星2の上限] は balance.js の stars(自動プレイで割り出す) ----
+function starTurns(no, diff) { const t = (BALS[diff === 'hard' ? 'hard' : 'normal'].stars || [])[no - 1]; return t || [99, 99]; }
+function starsFor(no, diff, turns) { const [t3, t2] = starTurns(no, diff); return turns <= t3 ? 3 : turns <= t2 ? 2 : 1; }
+// ---- ステージ選択: どのステージが選べるか。prog = { ステージ番号: { stars, best } }(その難しさの記録) ----
+function totalStars(prog) { let n = 0; for (const k in prog || {}) n += (prog[k] && prog[k].stars) || 0; return n; }
+function cleared(prog, no) { return !!(prog && prog[no] && prog[no].stars > 0); }
+// 章 c(0〜9)が開いているか: 前の章のボスを倒していれば開く(星の数は関係しない)
+function chapterOpen(prog, c) { return c === 0 || cleared(prog, c * CH_LEN); }
+// ステージが選べるか: 章が開いていて、章の中では前のステージをクリアしている
+function stageOpen(prog, no) {
+  const c = chapterOf(no), i = floorInChapter(no);
+  return chapterOpen(prog, c) && (i === 0 || cleared(prog, no - 1));
 }
 
 function eachCell(fn) { for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) fn(x, y); }
@@ -211,11 +310,12 @@ function makeEnemy(S, type) {
     type = pickWeighted(S, w);
   }
   const A = S.adapt || { hp: 1, atk: 1, armor: 1 };
-  const B = ETYPES[type], hm = hpMul(f) * A.hp * (1 + (S.overtime || 0) * 0.02), am = atkMul(f) * A.atk * (1 + (S.overtime || 0) * 0.01);
-  const e = { k: 'enemy', type, name: ENAME[type], hp: Math.max(1, Math.round(B.hp * hm * (B.boss ? bossMul(f) : 1))), atk: Math.max(1, Math.round(B.atk * am)),
-    cdMax: B.cd, exp: Math.max(1, Math.round(B.exp * Math.pow(hpMul(f), P.expGrowth))) };
+  const bf = isBossFloor(f) ? balOf(S).bossAtk[Math.min(9, chapterOf(f))] * (isEndless(f) ? P.endless.bossAtk : 1) : 1; // ボスの階はボスもお供も攻撃が重い
+  const B = ETYPES[type], hm = hpMul(f, S) * A.hp * (f === 1 ? dp(S).firstFloorHp : 1) * (1 + (S.overtime || 0) * 0.02), am = atkMul(f, S) * A.atk * bf * (1 + (S.overtime || 0) * 0.01);
+  const e = { k: 'enemy', type, name: ENAME[type], hp: Math.max(1, Math.round(B.hp * hm * (B.boss ? bossMul(f, S) : 1))), atk: Math.max(1, Math.round(B.atk * am)),
+    cdMax: B.cd };
   if (B.boss) e.boss = true;
-  if (B.armor) e.armor = Math.max(2, Math.round(B.armor * armorMul(f) * A.armor));
+  if (B.armor) e.armor = Math.max(2, Math.round(B.armor * armorMul(f, S) * A.armor));
   if (B.boom) e.boom = Math.round(B.boom * hm);
   if (B.heal) e.heal = Math.max(1, Math.round(B.heal * hm));
   if (B.healAll) e.healAll = Math.max(1, Math.round(B.healAll * hm));
@@ -232,9 +332,8 @@ function makeEnemyFrom(spec) {
   return e;
 }
 function bossTypeFor(f) {
-  const c = chapterOf(f);
-  if (c < CHAPTERS.length) return CHAPTERS[c].boss;
-  return CHAPTERS[(f / CH_LEN - 1) % CHAPTERS.length].boss; // 深淵ではボスが順にめぐる
+  if (isEndless(f)) return CHAPTERS[(f / CH_LEN - 1) % CHAPTERS.length].boss; // エンドレスはボスが順にめぐる
+  return CHAPTERS[chapterOf(f)].boss;
 }
 
 function genTile(S, drop) {
@@ -246,9 +345,7 @@ function genTile(S, drop) {
     if (n < minE) pE = 1; if (n >= maxE) pE = 0;
     if (rnd(S) < pE) return S.mode === 'stage' ? makeEnemy(S) : makeEnemyFrom(Object.assign({ type: 'slime' }, ETYPES.slime));
   }
-  if (S.stairs && !drop) return { k: 'floor' }; // 階段が出たあとは、アイテムを補充しない(居残ってぐるぐる稼げないように)。倒した敵のマスだけはアイテムが落ちる
-  const w = { sword: P.wSword + P.wSwordLuck * h.swordLuck, heart: P.wHeart, shield: P.wShield };
-  if (S.mode === 'stage') w.coin = P.wCoin;
+  const w = { sword: P.wSword + P.wSwordLuck * h.swordLuck, heart: S.mode === 'stage' ? curve('heart', f, S) : P.wHeart, shield: P.wShield };
   return { k: pickWeighted(S, w) };
 }
 
@@ -256,7 +353,6 @@ function genTile(S, drop) {
 // 岩と岩の「ななめのすき間」もすり抜けられない(gapBlocked)。バクダンの爆発で、となりの岩は壊せる。
 function rocksFor(f) {
   if (f < 2) return 0;
-  if (f > LAST_FLOOR) return 7;
   const i = floorInChapter(f), c = chapterOf(f);
   if (isBossFloor(f)) return 4 + (c >= 5 ? 1 : 0);
   return Math.min(7, 3 + Math.floor(i / 3) + (c >= 2 ? 1 : 0) + (c >= 6 ? 1 : 0)); // 3〜7個
@@ -323,8 +419,8 @@ function chargeBonus(h) { return Math.ceil(h.atk * 0.5 * (h.charge || 0)); }
 function startFloor(S, f) {
   const h = S.hero;
   S.floor = f; S.kills = 0; S.quota = quotaFor(f); S.stairs = false; S.bossDead = false; S.overtime = 0; S.phase = 'play'; S.tut = null;
-  S.offers = []; S.extraPick = 0; S.blessingAdUsed = false; S.drops = {}; S.fTurns = 0; S.fDmg = 0;
-  S.adapt = adaptFor(S);
+  S.drops = {};
+  S.adapt = { hp: 1, atk: 1, armor: 1 }; // ステージの敵の強さは、ステージ番号と難しさだけで決まる
   S.grid = emptyGrid();
   if (S.mode === 'stage' && f >= 2) placeRocks(S, f);
   const order = []; eachCell((x, y) => { if (!(x === h.x && y === h.y) && !S.grid[y][x]) order.push([x, y]); });
@@ -334,13 +430,22 @@ function startFloor(S, f) {
     S.grid[bc[1]][bc[0]] = makeEnemy(S, bossTypeFor(f));
   }
   for (const [x, y] of shuffle(S, order.slice())) if (!S.grid[y][x]) S.grid[y][x] = genTile(S);
+  if (S.mode === 'stage') eachCell((x, y) => { // はじめの敵の構えをばらす
+    const t = S.grid[y][x];
+    const o = dp(S).openCd;
+    if (t && t.k === 'enemy' && !t.boss && t.cdMax > o) t.cd = o + Math.floor(rnd(S) * (t.cdMax - o + 1));
+  });
   if (f === 1) { // 導入: 最初の一手を必ず気持ちよく決められる盤面
     h.x = 2; h.y = 4; S.grid[4][2] = null;
     S.grid[3][2] = { k: 'sword' }; S.grid[2][3] = { k: 'sword' }; S.grid[2][4] = { k: 'sword' };
-    S.grid[1][4] = makeEnemy(S, 'slime');
+    const e = S.grid[1][4] = makeEnemy(S, 'slime');
+    e.hp = e.maxhp = ETYPES.slime.hp; e.cd = e.cdMax; // 用意した最初の一手({剣}5)で必ず倒せる
     S.tut = [[2, 3], [3, 2], [4, 2], [4, 1]];
+    if (S.mode === 'stage') { // 最初の敵の数を抑える(多い分は剣に)
+      let n = 0, max = dp(S).firstFloorEnemies;
+      eachCell((x, y) => { const t = S.grid[y][x]; if (t && t.k === 'enemy' && t !== e) { if (++n >= max) S.grid[y][x] = { k: 'sword' }; } });
+    }
   }
-  S.checkpoint = JSON.stringify({ hero: h, floor: f, endless: S.endless, stats: S.stats });
 }
 
 // ---- 先読み（なぞっている最中の予測。盤面は書き換えない）----
@@ -438,10 +543,10 @@ function* turn(S, path) {
   const eff = () => Math.floor(c.pool * comboMul(c.combo)), mul = () => comboMul(c.combo);
   c.bossDealt = new Map(); // このターンにボスへ与えたダメージ(上限つき)
   let stairs = false;
-  S.turn++; S.stats.turns++; if (!S.stairs) S.fTurns = (S.fTurns || 0) + 1;
+  S.turn++; S.stats.turns++;
   for (const [x, y] of path) {
     const t = S.grid[y][x];
-    if (!t || t.k === 'ash') { h.x = x; h.y = y; yield { t: 'move', x, y }; continue; }
+    if (!t || t.k === 'ash') { if (t) S.grid[y][x] = null; h.x = x; h.y = y; yield { t: 'move', x, y }; continue; } // 灰は踏むと消える(勇者の足元に残さない。あとで補充される)
     if (t.k === 'floor') { S.grid[y][x] = null; h.x = x; h.y = y; yield { t: 'move', x, y }; continue; } // 何もないマス(通ったあとは敵がわくこともある)
     if (t.k === 'enemy') {
       if (t.armor && eff() < t.armor) { yield { t: 'clang', x, y }; break; }
@@ -473,10 +578,8 @@ function* turn(S, path) {
   }
   if (c.combo > S.stats.bestCombo) S.stats.bestCombo = c.combo;
   if (stairs) {
-    if (S.mode === 'lesson') { S.phase = 'clear'; yield { t: 'descend' }; return; }
-    updateHeat(S);
-    S.phase = (S.floor === LAST_FLOOR && !S.endless) ? 'win' : 'rest';
-    S.offers = pickOffers(S); S.extraPick = 0; S.blessingAdUsed = false;
+    S.phase = 'clear';
+    if (S.mode === 'stage') S.result = { turns: S.turn, stars: isEndless(S.floor) ? 0 : starsFor(S.floor, S.diff, S.turn) }; // クリアしたターン数で星(エンドレスは星なし)
     yield { t: 'descend' };
     return;
   }
@@ -505,7 +608,7 @@ function* turn(S, path) {
       const bomb = e.type === 'bomb';
       if (bomb) S.grid[y][x] = null;
       const dmg = e.atk, ab = e.pierce ? 0 : Math.min(h.guard, dmg);
-      h.guard -= ab; h.hp -= dmg - ab; S.fDmg = (S.fDmg || 0) + dmg - ab;
+      h.guard -= ab; h.hp -= dmg - ab;
       yield { t: 'attack', x, y, e, dmg: dmg - ab, absorbed: ab, bomb, pierce: !!e.pierce };
       if (h.hp <= 0) { h.hp = 0; S.phase = S.mode === 'lesson' ? 'fail' : 'dead'; S.failReason = 'dead'; S.killedBy = e.type; yield { t: 'dead' }; return; }
       if (e.drain && e.hp < e.maxhp) { const v = Math.min(e.maxhp - e.hp, Math.ceil(e.maxhp * 0.06)); e.hp += v; yield { t: 'drain', x, y, val: v }; }
@@ -559,8 +662,7 @@ function* killEnemy(S, x, y, e, c) {
   if (e.boss) S.bossDead = true;
   c.pool += h.refund;
   const heal = Math.min(h.vamp, h.maxhp - h.hp); h.hp += heal;
-  const exp = Math.ceil((e.exp || 1) * (1 + P.comboExp * (c.combo - 1)));
-  yield { t: 'kill', x, y, e, exp, combo: c.combo, heal, mul: comboMul(c.combo), pool: Math.floor(c.pool * comboMul(c.combo)) };
+  yield { t: 'kill', x, y, e, combo: c.combo, heal, mul: comboMul(c.combo), pool: Math.floor(c.pool * comboMul(c.combo)) };
   if (e.type === 'bomb') {
     yield { t: 'boom', x, y };
     const rubble = neighbors(x, y).filter(([nx, ny]) => isRock(S, nx, ny)); // 爆発でとなりの岩が壊れる
@@ -576,58 +678,17 @@ function* killEnemy(S, x, y, e, c) {
       }
     }
   }
-  if (S.mode !== 'stage') return; // レッスンでは育たない
-  h.exp += exp;
-  while (h.exp >= h.next) {
-    h.exp -= h.next; const big = levelUp(h); c.pool += P.lvAtk;
-    yield { t: 'levelup', pool: c.pool, big };
-  }
 }
 
-function pickOffers(S) {
-  const h = S.hero, T = tierOf(S.floor), cap = c => typeof c.max === 'function' ? c.max(T) : c.max;
-  return shuffle(S, CARDS.filter(c => (h.cards[c.id] || 0) < cap(c))).slice(0, 3).map(c => c.id);
-}
-// 祝福を受け取る。広告で2枚目が選べる状態なら、選んだ1枚を外して休憩所に留まる(true を返す)。
-function takeCard(S, id) {
-  if (S.phase !== 'rest' || !S.offers.includes(id)) return false;
-  const c = CARDS.find(c => c.id === id), h = S.hero;
-  c.apply(h, tierOf(S.floor)); h.cards[id] = (h.cards[id] || 0) + 1;
-  if (S.extraPick > 0) { S.extraPick--; S.offers = S.offers.filter(o => o !== id); return true; }
-  return false;
-}
-function buy(S, what) {
-  const h = S.hero;
-  if (S.phase !== 'rest') return false;
-  if (what === 'potion') { const c = potionCost(S); if (h.gold < c || h.hp >= h.maxhp) return false; h.gold -= c; h.hp = Math.min(h.maxhp, h.hp + Math.ceil(h.maxhp / 2)); return true; }
-  if (what === 'smith') { const c = smithCost(S); if (h.gold < c) return false; h.gold -= c; h.atk += smithGain(S); h.smith++; return true; }
-  return false;
-}
-function nextFloor(S) { startFloor(S, S.floor + 1); }
-function retryFloor(S) { // 同じ階からやり直す。詰みを作らないため少し回復して再開
-  const c = JSON.parse(S.checkpoint);
-  S.heat = Math.max(0, (S.heat || 0) - P.heatDeath); // やられたら手ごたえを下げる
-  S.hero = c.hero; S.endless = c.endless; S.stats = c.stats;
-  S.hero.hp = Math.max(S.hero.hp, Math.ceil(S.hero.maxhp * P.retryHeal));
-  S.hero.guard = 0;
-  startFloor(S, c.floor);
-}
-// 広告での復活: その場でHP全回復。すぐ攻撃が来ないよう敵の構えを戻し、止まっていた補充を済ませる。
+// 広告での復活: その場でHP全回復(ターン数はそのまま数える)。すぐ攻撃が来ないよう敵の構えを戻し、止まっていた補充を済ませる。
 function revive(S) {
-  if (S.phase !== 'dead' || S.reviveFloor === S.floor) return false;
+  if (S.phase !== 'dead' || S.reviveUsed) return false; // 1回の挑戦につき1度まで
   const h = S.hero;
-  h.hp = h.maxhp; S.phase = 'play'; S.reviveFloor = S.floor; S.heat = Math.max(0, (S.heat || 0) - P.heatDeath);
+  h.hp = h.maxhp; S.phase = 'play'; S.reviveUsed = true;
   eachCell((x, y) => { const t = S.grid[y][x]; if (t && t.k === 'enemy') t.cd = t.cdMax; });
   for (const _ of afterEnemies(S)) { /* 演出なしで反映 */ }
   return true;
 }
-// 広告で「祝福を2つ選ぶ」
-function grantExtraPick(S) {
-  if (S.phase !== 'rest' || S.blessingAdUsed || S.offers.length < 2) return false;
-  S.blessingAdUsed = true; S.extraPick = 1;
-  return true;
-}
-
 // =====================================================================
 // チュートリアル(レッスン)
 // 盤面は文字の地図で書く: . 空き / H 勇者 / s 剣 / h ハート / c コイン / g 盾 / r 岩 / 大文字 = legend の敵
@@ -723,21 +784,38 @@ const LESSONS = [
     intro: [
       '<b>先に攻撃してくる敵</b>（点が少ない・赤く光っている敵）から倒すと、ダメージを受けずに済みます。',
       '<b>岩</b>は通れません。岩と岩の<b>ななめのすき間</b>もすり抜けられないので、道すじを考えよう。',
+      '剣が少なく、1本の線では2体とも倒せません。<b>どちらから倒すか</b>が勝負です。',
     ],
     goal: 'killAll', goalText: '2ターン以内に、2体とも倒そう', limit: 2,
     rules: { enemyAct: true, refill: false, refillEnemies: false, stairs: false, walkEmpty: true },
-    map: ['. . A . . .', '. s r s . .', 's . r . B .', 's . s . s .', '. s . s . .', '. . H . . .'],
+    // 剣は5本。1本の線で全部拾っても{剣}は7までで、2体(8必要)は倒し切れない。攻撃が来る順に、1体ずつ倒す
+    map: ['. . A . . .', '. . r s . .', '. . r s B .', 's . . . . .', '. s . s . .', '. . H . . .'],
     legend: { A: { type: 'bat', hp: 4, atk: 3, cd: 1, cdMax: 2 }, B: { type: 'slime', hp: 4, atk: 1, cd: 3, cdMax: 3 } },
     guide: [[1, 4], [0, 3], [0, 2], [1, 1], [2, 0]],
     hints: ['コウモリは赤く光っている＝すぐ攻撃してくる。先にコウモリへ',
-      '次はスライム。残りの剣を拾いながら向かおう'],
+      '次はスライム。右の剣を拾いながら向かおう'],
     clear: '攻撃が来る順に倒せば、ダメージを受けません。',
   },
   {
-    id: 'l5', title: '階段で次の階へ', sub: 'ノルマ・階段・補充',
+    id: 'l9', title: '力をためる', sub: '勇者をタップ・岩を砕く',
     intro: [
-      '冒険では、<b>決められた数の敵</b>を倒すと<b>階段</b>があらわれます。',
-      '階段までなぞると次の階へ。なぞったマスには新しいマスが補充され、敵もまた現れます。',
+      'どこにも進めないときや、敵が硬くて{剣}が足りないときは、<b>勇者をタップ</b>して<b>力をためる</b>（1ターン使う）。',
+      '力をためると、<b>となりの岩が砕け</b>、次の線の {剣} が増えます。何回か続けてためると、さらに増えます。',
+    ],
+    goal: 'killAll', goalText: '力をためて、スライムを倒そう',
+    rules: { enemyAct: true, refill: false, refillEnemies: false, stairs: false, walkEmpty: true },
+    // 勇者は岩に囲まれて動けない。力をためると岩が砕け、{剣}2+1(ためた分)+1(剣) = 4 でスライム(HP4)をちょうど倒せる
+    map: ['. . . . . .', '. . A . . .', '. . s . . .', '. r r r . .', '. r H r . .', '. r r r . .'],
+    legend: { A: { type: 'slime', hp: 4, atk: 1, cd: 3, cdMax: 3 } },
+    hints: ['まわりは岩で動けない。勇者をタップして力をためよう',
+      '岩が砕けた！ためた力で剣を拾い、スライムへ'],
+    clear: '力をためると岩が砕け、{剣}も増えます。動けないときや、あと少し{剣}が足りないときに使おう。',
+  },
+  {
+    id: 'l5', title: '階段でクリア', sub: 'ノルマ・階段・補充',
+    intro: [
+      'ステージでは、<b>決められた数の敵</b>を倒すと<b>階段</b>があらわれます。',
+      '階段までなぞるとクリア。それまでは、なぞったマスに新しいマスが補充され、敵もまた現れます。',
       '残りの数は、画面右上の<b>「あと○体」</b>で確かめられます。',
     ],
     goal: 'stairs', quota: 2,
@@ -745,7 +823,7 @@ const LESSONS = [
     map: ['c s h s c g', 's A s c s s', 'g s s s B c', 's h c s s s', 'c s H s g h', 's c s h s c'],
     legend: { A: { type: 'slime', hp: 3, atk: 1 }, B: { type: 'slime', hp: 4, atk: 1 } },
     hints: ['敵を2体倒すと階段があらわれるよ'],
-    clear: '階段をくだると<b>休憩所</b>へ。<b>祝福</b>（強化）をひとつ選んで、さらに深くへ進みます。<br>10階ごとに景色と敵が変わり、章の最後にボスが待っています。',
+    clear: '少ないターンでクリアするほど、星が増えます。<br>10ステージごとに景色と敵が変わり、章の最後にボスが待っています。',
   },
   {
     id: 'l6', title: 'よろいのボス', sub: 'ボスは削って倒す・鎧', enemyIntro: 'general',
@@ -769,7 +847,7 @@ function newLesson(id, seed) {
     rules: Object.assign({}, STAGE_RULES, { maxLen: 0 }, L.rules), hero: newHero(), floor: 1, grid: emptyGrid(), goal: L.goal,
     kills: 0, quota: L.quota || 99, stairs: false, bossDead: false, overtime: 0, turn: 0, phase: 'play', limit: L.limit || 0,
     endless: false, offers: [], extraPick: 0, tut: L.guide ? L.guide.slice() : null,
-    stats: { kills: 0, bestCombo: 0, turns: 0 }, checkpoint: null };
+    stats: { kills: 0, bestCombo: 0, turns: 0 } };
   L.map.forEach((row, y) => row.trim().split(/\s+/).forEach((ch, x) => {
     if (ch === 'H') { S.hero.x = x; S.hero.y = y; }
     else if (ch === 's') S.grid[y][x] = { k: 'sword' };
@@ -787,16 +865,16 @@ function serialize(S) { return JSON.stringify(S, (k, v) => (k.charAt(0) === '_' 
 function deserialize(str) {
   const S = JSON.parse(str);
   if (!S || !S.hero || !Array.isArray(S.grid) || S.grid.length !== GH) return null;
-  if (S.mode === 'stage' && S.v !== SAVE_VERSION) return null; // 旧形式の冒険は引き継がない
+  if (S.mode === 'stage' && S.v !== SAVE_VERSION) return null; // 冒険モードのころのセーブは引き継がない
   if (S.mode === 'lesson') S.lesson = LESSONS.find(l => l.id === S.lessonId);
   if (typeof S.seed !== 'number') S.seed = newSeed();
-  S.rules = S.mode === 'stage' ? Object.assign({}, STAGE_RULES) : Object.assign({}, STAGE_RULES, S.rules || {}); // 冒険は今のルールで続ける
+  S.rules = S.mode === 'stage' ? Object.assign({}, STAGE_RULES) : Object.assign({}, STAGE_RULES, S.rules || {});
   return S;
 }
 
-root.HH = { GW, GH, CH_LEN, LAST_FLOOR, P, BAL, CARDS, ENAME, ETYPES, CHAPTERS, ENDLESS, LESSONS,
-  isBossFloor, quotaFor, adaptFor, expectAt, expectTurns, expNext, chapterOf, tierOf, chapterInfo, floorInChapter, bossTypeFor, hpMul, atkMul, bossMul, guardMax,
-  coinValue, potionCost, smithCost, smithGain, newHero, newGame, newLesson, eachCell, countEnemies, findBoss,
-  makeEnemy, sim, addCheck, comboMul, capLeft, chargeBonus, noChokepoint, rocksFor, gapBlocked, allReachable, canAdd, hasMove, turn, pickOffers, takeCard, buy, nextFloor, retryFloor, revive, grantExtraPick,
+root.HH = { GW, GH, CH_LEN, LAST_FLOOR, P, DIFFS, BALS, BAL, diffOf, ENAME, ETYPES, CHAPTERS, ENDLESS, LESSONS, isEndless,
+  isBossFloor, quotaFor, chapterOf, chapterInfo, floorInChapter, bossTypeFor, hpMul, atkMul, bossMul, guardMax,
+  coinValue, newHero, heroFor, newStage, solvable, starTurns, starsFor, totalStars, cleared, chapterOpen, stageOpen, newLesson, eachCell, countEnemies, findBoss,
+  makeEnemy, sim, addCheck, comboMul, capLeft, chargeBonus, noChokepoint, rocksFor, gapBlocked, allReachable, canAdd, hasMove, turn, revive,
   goalCleared, serialize, deserialize, rnd };
 })(typeof window !== 'undefined' ? window : globalThis);

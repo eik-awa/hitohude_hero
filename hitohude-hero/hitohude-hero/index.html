@@ -93,6 +93,12 @@ body.dim #app{filter:grayscale(.85) brightness(.5)}
 /* なぞっている間だけ出る「やめる」(ここへ指を合わせてはなすとキャンセル) */
 #cancelZone{height:52px;display:flex;align-items:flex-start;justify-content:center;padding-top:4px;opacity:0;transition:opacity .12s;pointer-events:none}
 #cancelZone.on{opacity:1}
+/* 「階段へ」ボタン: 画面下の真ん中(キャンセル欄と同じ場所。なぞっている間は出さない) */
+#stairsBtn{position:absolute;left:50%;bottom:6px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:1px;padding:8px 26px;border:none;border-radius:0;background:var(--amber);color:#1a0f04;font-size:16px;box-shadow:inset 1px 1px 0 var(--amber-hi),inset -1px -2px 0 var(--amber-lo),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge);animation:blink 1.2s infinite}
+#stairsBtn:active{transform:translateX(-50%) translateY(1px)}
+#stairsBtn small{font-size:11px}
+#stairsBtn:disabled{background:var(--stone);color:var(--ink3);box-shadow:inset 1px 1px 0 var(--stone-hi),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge);animation:none}
+body.titlemode #stairsBtn{visibility:hidden}
 #cancelZone .cz{display:flex;align-items:center;gap:6px;padding:7px 18px;background:var(--win);color:var(--ink2);font-size:14px;box-shadow:inset 0 0 0 2px var(--frame),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge);transition:transform .1s}
 #cancelZone .cz b{font-weight:normal;font-size:16px}
 #cancelZone.hot .cz{background:#c8352a;color:#fff;box-shadow:inset 0 0 0 2px #ff8a7a,0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge);transform:scale(1.15)}
@@ -165,6 +171,29 @@ h3 small{font-size:11.5px;letter-spacing:0;color:var(--ink3)}
 .lessons .no{flex:none;width:34px;height:34px;border-radius:3px;background:var(--stone);border:2px solid var(--edge);box-shadow:inset 1px 1px 0 var(--stone-hi);display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--gold)}
 .lessons .done .no{background:#3f8a4e;box-shadow:inset 1px 1px 0 #6fc47e;color:#0b2414}
 .lessons b{display:block;font-weight:normal;font-size:16px}.lessons small{font-size:12px;color:var(--ink2)}
+/* ステージ選択 */
+.chaps{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:2px 2px 10px}
+.chaps button{display:flex;flex-direction:column;align-items:center;gap:1px;padding:6px 2px;border:none;border-radius:0;background:var(--stone);color:var(--ink);box-shadow:inset 1px 1px 0 var(--stone-hi),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.chaps button b{font-weight:normal;font-size:16px}.chaps button small{font-size:11px;color:var(--gold);min-height:13px}
+.chaps button.on{background:var(--amber-lo);box-shadow:inset 0 0 0 2px var(--amber),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.chaps button.lock{opacity:.55}
+.chname{margin:4px 2px 8px;font-weight:normal;font-size:15px;color:var(--gold)}
+.stages{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:0 2px 8px}
+.stages button{display:flex;flex-direction:column;align-items:center;gap:1px;padding:8px 2px 6px;border:none;border-radius:0;background:linear-gradient(#1f1c29 0 7px,var(--win) 7px);color:var(--ink);box-shadow:inset 0 2px 0 #3a3446,inset 0 -3px 0 #0b0a10,0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.stages button:active{transform:translateY(1px)}
+.stages button b{font-weight:normal;font-size:18px}.stages button small{font-size:10px;color:#ff8a7a;min-height:12px}.stages button i{font-style:normal;font-size:11px;color:var(--gold);letter-spacing:-1px}
+.stages button.boss{box-shadow:inset 0 0 0 2px #a4483c,0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.stages button.perfect{background:linear-gradient(#3a3016 0 7px,#2a2312 7px)}
+.stages button.lock,.stages button:disabled{opacity:.45}
+.lockmsg{text-align:center;margin:18px 4px}
+.endlessbtn{display:flex;align-items:center;justify-content:center;gap:10px;width:calc(100% - 4px);margin:0 2px 10px;padding:8px;border:none;border-radius:0;background:linear-gradient(90deg,#241a3a,#3a2459,#241a3a);color:var(--ink);font-size:15px;box-shadow:inset 1px 1px 0 #5a4380,0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.endlessbtn b{font-weight:normal;font-size:20px;color:var(--gold)}
+.endlessbtn.on{box-shadow:inset 0 0 0 2px var(--amber),0 -2px 0 var(--edge),0 2px 0 var(--edge),-2px 0 0 var(--edge),2px 0 0 var(--edge)}
+.endlessbtn.lock{opacity:.55}
+.bigstars{font-size:34px;color:var(--gold);letter-spacing:4px;text-align:center;margin:4px 0 2px;text-shadow:0 2px 0 #000}
+/* 遊んでいる間の「いま取れる星」 */
+.starnow{color:var(--gold);font-size:13px;letter-spacing:-1px}.starnow small{font-size:11px;color:var(--ink2);letter-spacing:0}
+.starnow.s2{color:#e8c25a}.starnow.s1{color:var(--ink3)}
 .intro{text-align:left;background:var(--win);border:2px solid var(--edge);box-shadow:inset 0 0 0 2px var(--frame);border-radius:3px;padding:12px 14px;display:flex;flex-direction:column;gap:9px;font-size:14px;line-height:1.7}
 .intro p{display:flex;gap:8px}.intro p::before{content:'▸';color:var(--gold);flex:none}
 .enemycard{display:flex;gap:12px;align-items:center;text-align:left;background:var(--win);border:2px solid var(--edge);box-shadow:inset 0 0 0 2px var(--frame);border-radius:3px;padding:12px}
@@ -214,6 +243,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;heigh
     <div id="stage"><canvas id="cv"></canvas><div id="banner"></div></div>
     <div id="info"></div>
     <div id="cancelZone"><div class="cz"><b>✕</b>ここではなすとキャンセル</div></div>
+    <button id="stairsBtn" hidden>階段へ</button>
   </div>
 </div>
 <div id="tip" hidden></div>
