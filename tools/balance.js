@@ -4,6 +4,7 @@
 //   node tools/balance.js report [1ステージの挑戦数]                   … 今の balance.js のままレポートだけ作り直す
 //   node tools/balance.js rescue                                       … ほとんど勝てないステージだけ敵を弱め、星とレポートを作り直す
 //   node tools/balance.js reseed [ステージ番号…]                       … 1本の線で倒し切れる・星3が短すぎる盤面を引き直し、星とレポートを作り直す
+//   node tools/balance.js tighten [ステージ番号…]                      … 星3を「特定の道すじでしか届かない」くらいに。すなおな盤面を選び直す
 //   node tools/balance.js verify                                       … 全ステージがクリアできるか確かめ、できない盤面は引き直す(NO_FIX=1 で確かめるだけ)
 // 難しさは環境変数 DIFF で選ぶ(なし = ふつう / DIFF=hard = むずかしい)。レポートは docs/balance_report.md(ふつう)/ balance_report_hard.md
 // FREEZE=1 を付けると、敵のHPとボスのHPを動かさず攻撃だけを合わせる(HPと攻撃を同時に動かすと行ったり来たりするときの仕上げに)
@@ -59,14 +60,82 @@ const TARGET = { kpt: (c, end) => CURVE.kpt[c] * SAW.kpt[end ? 1 : 0], bossStrok
 const oddsGap = (t, est) => (t / (1 - t)) / (Math.max(1e-3, est) / Math.max(1e-3, 1 - est));
 const STAGES = [...Array(100)].map((_, i) => i + 1), BOSS_STAGES = STAGES.filter(f => f % 10 === 0);
 
+// 星3の基準を探す強さ(rules.js の minTurnSearch)。広いほど短い手順が見つかる(作業用スレッドでも同じ強さを使うので、ここで決める)
+const SEARCH = { beam: 60, branch: 6, width: 16, maxTurns: 40 };
 if (!isMainThread) { // ---- 作業用スレッド: 渡されたステージと迷い方の種で遊ばせる ----
   const R = require('./stage_sim');
   const H = R.load(RULES, workerData.bal), M = R.makeSim(H);
+  if (workerData.kind === 'search') { // 最短クリアの探索(星3の基準)
+    parentPort.postMessage(workerData.jobs.map(no => { const r = H.minTurnSearch(H.newStage(no, workerData.diff), SEARCH); return { no, turns: r ? r.turns : 0 }; }));
+    return;
+  }
+  if (workerData.kind === 'pinch') { // 攻撃の上乗せ(pinch)の候補を測る。盤面の種と倍率ごとに、bal を作り直して遊ばせる
+    const out = [];
+    for (const j of workerData.jobs) {
+      const all = JSON.parse(JSON.stringify(workerData.bal)), b = all[workerData.diff];
+      b.seedSalt = (b.seedSalt || Array(100).fill(0)).slice(); b.seedSalt[j.no - 1] = j.salt;
+      b.pinch = (b.pinch || Array(100).fill(1)).slice(); b.pinch[j.no - 1] = j.m;
+      const H2 = R.load(RULES, all), M2 = R.makeSim(H2), S = H2.newStage(j.no, workerData.diff);
+      const first = j.no % 10 === 0 ? 0 : firstStrokeMax(H2, S);
+      const r = marginSearch(H2, S);
+      const cas = [...Array(j.n)].map((_, i) => M2.playStage(j.no, workerData.diff, 'casual', 4242 + i * 13));
+      const K = M2.playStage(j.no, workerData.diff, 'skilled', 1);
+      const cl = cas.filter(F => F.cleared).map(F => F.turns).sort((a, b) => a - b);
+      // 星3の基準 = 探索と自動プレイのいちばん短いクリア。余裕 = その手数で勝てたもののうち、途中の最小HPがいちばん高いもの
+      const wins = cas.concat([K]).filter(F => F.cleared).map(F => ({ turns: F.turns, margin: F.minHp }));
+      if (r) wins.push(r);
+      const t3 = wins.length ? Math.min(...wins.map(w => w.turns)) : 0, margin = t3 ? Math.max(...wins.filter(w => w.turns === t3).map(w => w.margin)) : NaN;
+      out.push(Object.assign({}, j, { first, quota: S.quota, t3, margin, searchT: r ? r.turns : 0,
+        death: cas.filter(F => F.died).length / j.n, clear: cl.length / j.n, med: cl.length ? cl[cl.length >> 1] : 0,
+        star3: t3 ? cas.filter(F => F.cleared && F.turns <= t3).length / j.n : 0, skilled: K.cleared ? K.turns : 0, skilledHp: K.minHp }));
+    }
+    parentPort.postMessage(out);
+    return;
+  }
   parentPort.postMessage(workerData.jobs.map(j => M.playStage(j.no, workerData.diff, j.bot, j.seed)));
   return;
 }
+// 最短クリアの探索(minTurnSearch と同じ考え方)で、いちばん少ないターン数と、その手数で勝てる道すじのうち「途中の最小HP」がいちばん高いもの(= 余裕)を返す。
+// 残す盤面の選び方を2通り(クリアへの近さだけ / HPも重く見る)試して、短いほう・余裕の大きいほうを取る
+function marginSearch(H, S0, o) {
+  o = Object.assign({}, SEARCH, o || {});
+  const clone = X => { const T = JSON.parse(JSON.stringify(X)); T.rules = Object.assign({}, X.rules); return T; };
+  let best = null;
+  for (const hpW of [0, 400]) {
+    const s0 = clone(S0); s0._mh = s0.hero.hp;
+    let layer = [s0];
+    for (let d = 1; d <= o.maxTurns && layer.length; d++) {
+      if (best && d > best.turns) break;
+      const next = [], seen = new Set(); let m = -1;
+      for (const S of layer) {
+        const cands = H.botCandidates(S, o.width, o.branch), route = H.stairsPath(S);
+        if (route) cands.unshift(route);
+        for (const p of cands) {
+          const T = clone(S); for (const _ of H.turn(T, p)) { }
+          T._mh = Math.min(S._mh, Math.max(0, T.hero.hp));
+          if (T.phase === 'clear') { m = Math.max(m, T._mh / T.hero.maxhp); continue; }
+          if (T.phase !== 'play') continue;
+          const k = T.hero.x + ',' + T.hero.y + '|' + T.kills + '|' + T.hero.hp + '|' + T.hero.guard + '|' + (T.hero.charge || 0) + '|' + JSON.stringify(T.grid);
+          if (seen.has(k)) continue; seen.add(k);
+          next.push({ T, v: H.progressOf(T) + hpW * T._mh / T.hero.maxhp });
+        }
+      }
+      if (m >= 0) { if (!best || d < best.turns || m > best.margin) best = { turns: d, margin: m }; break; }
+      next.sort((a, b) => b.v - a.v); layer = next.slice(0, o.beam).map(x => x.T);
+    }
+  }
+  return best;
+}
 
 const NW = Math.max(2, require('os').cpus().length - 1);
+function searchStages(bal, stages = STAGES) { // ステージごとの最短クリアのターン数(見つからなければ 0)
+  const chunks = [...Array(NW)].map(() => []); stages.forEach((no, i) => chunks[i % NW].push(no));
+  const all = withMode(bal);
+  return Promise.all(chunks.filter(c => c.length).map(js => new Promise((res, rej) => {
+    const w = new Worker(__filename, { workerData: { bal: all, diff: MODE, jobs: js, kind: 'search' } });
+    w.on('message', res); w.on('error', rej);
+  }))).then(a => { const by = {}; for (const r of a.flat()) by[r.no] = r.turns; return by; });
+}
 let FULL = null; // balance.js の全体(難しさごと)。調整はこのうち MODE の表だけを動かす
 const withMode = bal => Object.assign({}, FULL || {}, { [MODE]: bal });
 // 各ステージを n 回ずつ遊ばせる。結果はステージごとの配列
@@ -134,7 +203,9 @@ async function calibrate() {
   for (let it = 1; it <= iters; it++) {
     const d0 = +process.argv[5] || 0.7, damp = it <= 4 ? d0 : it <= 9 ? Math.min(d0, 0.5) : 0.3;
     // ボスのステージは盤面が1つしかなく、攻撃の少しの差で勝ち負けが大きく変わるので、多めに挑戦させる
-    const by = await runStages(bal, 'casual', N, 100000 * it), byBoss = await runStages(bal, 'casual', N * 3, 100000 * it + 50000, BOSS_STAGES);
+    // 攻撃の上乗せ(pinch。章の6〜10ステージ目のぎりぎりの星3)は外して測る(章ごとの死ぬ率の土台を合わせ、pinch はその上に乗せる)
+    const flatBal = Object.assign({}, bal, { pinch: undefined });
+    const by = await runStages(flatBal, 'casual', N, 100000 * it), byBoss = await runStages(flatBal, 'casual', N * 3, 100000 * it + 50000, BOSS_STAGES);
     for (const no of BOSS_STAGES) by[no] = (by[no] || []).concat(byBoss[no] || []);
     const m = measure(by);
     const hp = flat(bal.hp), bm = bal.boss.slice();
@@ -209,19 +280,20 @@ async function rescue(bal, n = 40) {
     const bad = STAGES.filter(no => { const A = by[no] || [], cl = A.filter(F => F.cleared).length / Math.max(1, A.length); return cl < (no % 10 === 0 ? 0.03 : 0.1); });
     if (!bad.length) break;
     console.log('rescue round', round, 'stages', bad.join(','));
-    const atkF = bal.atkF.slice(), bA = bal.bossAtk.slice();
+    const atkF = bal.atkF.slice(), bA = bal.bossAtk.slice(), pn = (bal.pinch || Array(100).fill(1)).slice();
     for (const no of bad) {
-      if (no % 10 === 0) bA[chapterOf(no)] = r2(bA[chapterOf(no)] * 0.9);
+      if (pn[no - 1] > 1) pn[no - 1] = r2(Math.max(1, pn[no - 1] * 0.9)); // ぎりぎりの星3のステージは、上乗せのほうを弱める
+      else if (no % 10 === 0) bA[chapterOf(no)] = r2(bA[chapterOf(no)] * 0.9);
       else { atkF[no - 1] = r2(atkF[no - 1] * 0.85); if (no % 10 === 9) atkF[no] = atkF[no - 1]; } // 9ステージ目はボスのステージの基準も兼ねる
     }
-    bal = Object.assign({}, bal, { atkF, bossAtk: bA });
+    bal = Object.assign({}, bal, { atkF, bossAtk: bA, pinch: pn });
     writeBal(bal);
   }
   return bal;
 }
 
 // ---- 星の基準ターン ----
-// 星3 = いろいろな遊び方で何度も挑戦して見つかった、いちばん短いクリアのターン数(上手な人が工夫すれば届く)
+// 星3 = 最短クリアの探索(rules.js の minTurnSearch)と、いろいろな遊び方の挑戦で見つかった、いちばん短いクリアのターン数
 // 星2 = ふつうの人のクリアの中央値(切り上げ)。星3より1ターン以上長くする
 async function computeStars(bal, n) {
   n = n || +process.env.STAR_N || 40;
@@ -235,8 +307,11 @@ async function computeStars(bal, n) {
     for (const no of few) res.casual[no] = (res.casual[no] || []).concat(more[no] || []);
     console.log('stars: extra attempts for', few.join(','));
   }
+  // 星3 = 最短クリアの探索で見つかったターン数(自動プレイの最短と比べて短いほう)。見つかった手順どおりに動けば必ず取れる、ぎりぎりのライン
+  const found = await searchStages(bal);
   const stars = STAGES.map(no => {
     const all = Object.values(res).flatMap(by => (by[no] || []).filter(F => F.cleared).map(F => F.turns));
+    if (found[no]) all.push(found[no]);
     const cas = (res.casual[no] || []).filter(F => F.cleared).map(F => F.turns);
     if (!all.length) return [99, 99];
     const t3 = Math.min(...all), t2 = Math.max(t3 + 1, Math.ceil(quantile(cas.length ? cas : all, 0.5)));
@@ -408,6 +483,109 @@ async function verify() {
   if (unsolved.length && !process.env.NO_FIX) await reseed(unsolved);
   return unsolved;
 }
+// ---- 星3を限定的にする: すなおに遊んでも最短にたどり着いてしまう盤面を、特定の道すじを見つけないと届かない盤面に替える ----
+// ステージごとに、最短クリアの探索で星3の基準(最短ターン)を求め、ふつうの人の自動プレイ40回のうち何回それに届くか(星3の率)を測る。
+// 率が STAR3_MAX を超えるステージは、種を変えた盤面を試し、率が STAR3_MAX 以下で、負ける率が目標に近く、
+// 1本目の線でノルマに届かない(ボスは見ない)盤面を選ぶ。最後に星・解けるかの確認・レポートを作り直す
+const STAR3_MAX = +process.env.STAR3_MAX || 0.1;
+async function evalStage(bal, no, salt) {
+  const seedSalt = (bal.seedSalt || Array(100).fill(0)).slice(); seedSalt[no - 1] = salt;
+  const cand = Object.assign({}, bal, { seedSalt }), H = require('./stage_sim').load(RULES, withMode(cand)), S = H.newStage(no, MODE);
+  const boss = no % 10 === 0;
+  if (!boss && firstStrokeMax(H, S) >= S.quota) return null;
+  const r = H.minTurnSearch(S, SEARCH); if (!r) return null;
+  const cas = (await runStages(cand, 'casual', 40, 880000 + salt * 37, [no]))[no] || [];
+  const rate = cas.filter(F => F.cleared && F.turns <= r.turns).length / Math.max(1, cas.length), d = cas.filter(F => F.died).length / Math.max(1, cas.length);
+  return { salt, t3: r.turns, rate, d, clears: cas.filter(F => F.cleared).length };
+}
+async function tighten() {
+  let bal = loadBal();
+  const arg = process.argv.slice(3).map(Number).filter(Boolean), list = arg.length ? arg : STAGES;
+  const logit = p => Math.log(Math.max(0.01, Math.min(0.99, p)) / (1 - Math.max(0.01, Math.min(0.99, p))));
+  let changed = 0, kept = 0;
+  for (const no of list) {
+    const boss = no % 10 === 0, t = boss ? TARGET.bossDeath(chapterOf(no)) : TARGET.deathFloor(no), cur = (bal.seedSalt || [])[no - 1] | 0;
+    const now = await evalStage(bal, no, cur);
+    if (now && now.rate <= STAR3_MAX) { kept++; continue; }
+    const minT = boss ? 0 : no === 1 ? 3 : 4;
+    let best = null;
+    for (let k = 1; k <= SALTS; k++) {
+      const c = await evalStage(bal, no, cur + k);
+      if (!c || c.clears < 3 || c.t3 < minT) continue;
+      const score = Math.abs(logit(c.d) - logit(t)) + 6 * Math.max(0, c.rate - STAR3_MAX);
+      if (!best || score < best.score) best = Object.assign(c, { score });
+      if (c.rate <= STAR3_MAX && Math.abs(logit(c.d) - logit(t)) < 0.4) break; // 十分よい盤面が見つかった
+    }
+    const pct = x => Math.round(100 * x) + '%';
+    if (best && (!now || best.rate < now.rate)) {
+      bal.seedSalt = (bal.seedSalt || Array(100).fill(0)).slice(); bal.seedSalt[no - 1] = best.salt; changed++; writeBal(bal);
+      console.log('  stage', no, '星3の率', now ? pct(now.rate) : '-', '→', pct(best.rate), '(星3', best.t3 + 'ターン・死ぬ率', pct(best.d), '目標', pct(t) + ')');
+    } else console.log('  stage', no, 'そのまま(星3の率', now ? pct(now.rate) : '-', ')');
+  }
+  console.log('tighten', MODE, '選び直した', changed, '・もともと限定的', kept);
+  bal = await computeStars(bal); writeBal(bal); console.log('wrote', OUT_JS);
+  if ((await verify()).length) return;
+  await report(bal, +process.env.REPORT_N || 60);
+}
+// ---- ぎりぎりの星3: 章の6〜10ステージ目を「HPぎりぎりで最短の道すじを通さないと星3が取れない」盤面にする ----
+// ステージごとに、盤面の種(seedSalt)と敵の攻撃の上乗せ(pinch)の組み合わせを試し、
+//   ふつうの人の死ぬ率が PINCH.death(ボスは PINCH.bossDeath)以下で、クリアは PINCH.minClear 以上、1本目の線でノルマに届かない
+// ものの中から、星3の道すじの余裕(途中の最小HP ÷ 最大HP)が PINCH.margin に近いものを選ぶ。最後に星・解けるかの確認・レポートを作り直す。
+// 攻撃の上乗せは atkF とは別の表(pinch)なので、calibrate(章ごとの死ぬ率合わせ)は pinch を外して測る
+const PINCH = {
+  from: 6,                                                                    // 章の何ステージ目から(6〜10)
+  margin: [0.3, 0.27, 0.24, 0.21, 0.18, 0.16, 0.15, 0.14, 0.13, 0.12],        // 星3の道すじの余裕の目標(章ごと。低い章は少しゆるめ)
+  death: [0.1, 0.12, 0.15, 0.18, 0.2, 0.23, 0.26, 0.29, 0.32, 0.35],          // ふつうの人の死ぬ率の上限(6〜9ステージ目。低い章は星2まではふつうに取れるように低め)
+  bossDeath: [0.1, 0.1, 0.12, 0.15, 0.2, 0.27, 0.35, 0.43, 0.53, 0.68],       // ボスの死ぬ率の上限
+  minClear: 0.4,                                                              // ふつうの人のクリア率の下限(星2が取れるように)
+  star3: 0.15,                                                                // ふつうの人がたまたま星3に届く率の上限(すなおに遊んで届く盤面は選ばない)
+  ms: [1, 1.15, 1.3, 1.5, 1.75, 2, 2.4, 2.8, 3.3, 4, 5],                       // 試す攻撃の倍率
+  salts: +process.env.PINCH_SALTS || 10, n: +process.env.PINCH_N || 60,
+};
+const isPinchStage = no => (no - 1) % 10 + 1 >= PINCH.from;
+function runPinchJobs(bal, jobs) {
+  const chunks = [...Array(NW)].map(() => []); jobs.forEach((j, i) => chunks[i % NW].push(j));
+  const all = withMode(bal);
+  return Promise.all(chunks.filter(c => c.length).map(js => new Promise((res, rej) => {
+    const w = new Worker(__filename, { workerData: { bal: all, diff: MODE, jobs: js, kind: 'pinch' } });
+    w.on('message', res); w.on('error', rej);
+  }))).then(a => a.flat());
+}
+async function pinch() {
+  let bal = loadBal();
+  const arg = process.argv.slice(3).map(Number).filter(Boolean), list = arg.length ? arg : STAGES.filter(isPinchStage);
+  const base = Object.assign({}, bal, { pinch: Array(100).fill(1) });
+  const jobs = [];
+  for (const no of list) {
+    const cur = (bal.seedSalt || [])[no - 1] | 0;
+    for (let k = 0; k <= PINCH.salts; k++) for (const m of PINCH.ms) jobs.push({ no, salt: cur + k, m, n: PINCH.n });
+  }
+  console.log('pinch', MODE, 'stages', list.join(','), 'jobs', jobs.length);
+  const res = process.env.PINCH_LOAD ? JSON.parse(fs.readFileSync(process.env.PINCH_LOAD, 'utf8')).filter(r => list.includes(r.no)) : await runPinchJobs(base, jobs);
+  if (process.env.PINCH_DUMP) fs.writeFileSync(process.env.PINCH_DUMP, JSON.stringify(res));
+  const pinchArr = (bal.pinch || Array(100).fill(1)).slice(), seedSalt = (bal.seedSalt || Array(100).fill(0)).slice();
+  const pct = x => isFinite(x) ? Math.round(100 * x) + '%' : '-';
+  for (const no of list) {
+    const c = chapterOf(no), boss = no % 10 === 0, cap = boss ? PINCH.bossDeath[c] : PINCH.death[c], tgt = PINCH.margin[c];
+    const cur = (bal.seedSalt || [])[no - 1] | 0;
+    const now = res.find(r => r.no === no && r.salt === cur && r.m === 1);
+    const ok = res.filter(r => r.no === no && r.t3 && (boss || (r.first < r.quota && r.t3 >= 4)) && r.death <= cap && r.clear >= PINCH.minClear && r.star3 <= PINCH.star3);
+    // 余裕が目標より大きいほど減点。目標の4割より小さすぎても少し減点(ぎりぎりすぎて見つけにくい)。上手な自動プレイが死ぬ盤面も減点。同じくらいなら今の盤面・小さい倍率
+    const score = r => Math.max(0, r.margin - tgt) * 4 + Math.max(0, tgt * 0.4 - r.margin) + (r.skilled ? 0 : 0.15) + (r.salt !== cur ? 0.02 : 0) + 0.01 * (r.m - 1);
+    ok.sort((a, b) => score(a) - score(b));
+    const b = ok[0];
+    if (!b) { console.log('  stage', no, '条件に合う組み合わせなし(そのまま)'); continue; }
+    pinchArr[no - 1] = b.m; seedSalt[no - 1] = b.salt;
+    console.log('  stage', no, '余裕', now ? pct(now.margin) : '-', '→', pct(b.margin), '(目標', pct(tgt) + ') 倍率×' + b.m, b.salt !== cur ? '盤面 ' + cur + '→' + b.salt : '',
+      '| 星3', b.t3 + 'T・ふつうの中央値', b.med + 'T・死ぬ率', pct(b.death), '(上限', pct(cap) + ')・上手', b.skilled ? b.skilled + 'T' : '死', '星3の率', pct(b.star3));
+  }
+  bal = Object.assign({}, bal, { pinch: pinchArr, seedSalt });
+  writeBal(bal);
+  if (process.env.PINCH_DRY) return;
+  bal = await computeStars(bal); writeBal(bal); console.log('wrote', OUT_JS);
+  if ((await verify()).length) return;
+  await report(bal, +process.env.REPORT_N || 60);
+}
 async function rescueOnly() { let bal = loadBal(); bal = await rescue(bal); bal = await computeStars(bal); writeBal(bal); console.log('wrote', OUT_JS); await report(bal, +process.env.REPORT_N || 60); }
 async function starsOnly() { let bal = loadBal(); bal = await computeStars(bal, +process.argv[3] || 0); writeBal(bal); console.log('wrote', OUT_JS); }
-({ report: () => report(), stars: starsOnly, rescue: rescueOnly, reseed: () => reseed(), verify }[process.argv[2]] || calibrate)().catch(e => { console.error(e); process.exit(1); });
+({ report: () => report(), stars: starsOnly, rescue: rescueOnly, reseed: () => reseed(), verify, tighten, pinch }[process.argv[2]] || calibrate)().catch(e => { console.error(e); process.exit(1); });
