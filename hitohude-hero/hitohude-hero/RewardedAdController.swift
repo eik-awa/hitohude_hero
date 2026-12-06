@@ -95,6 +95,10 @@ final class RewardedAdController: NSObject {
     private static let showingNetworkKey = "hh.rewardAd.showingNetwork"
     private var didReportKilledDuringShow = false
     private var onResult: ((RewardAdResult) -> Void)?
+    /// 広告の表示を始めた瞬間に1回だけ呼ぶ(JS 側の「結果待ち」の見張りを止めるため)。
+    /// 見張りが広告の再生時間まで数えると、長い広告を最後まで見ている最中に失敗扱いになり、
+    /// 後から届いた rewarded が無視されて報酬が付かない(深海戦航で実際に起きた不具合)。
+    private var onShowStart: (() -> Void)?
     /// show() がロード完了前に呼ばれた場合に保持する待機中コールバック。
     private var pendingCompletion: ((RewardAdResult) -> Void)?
 
@@ -259,8 +263,9 @@ final class RewardedAdController: NSObject {
     /// (再試行の待ち時間中でも、ボタン押下ではすぐにロードする)。
     /// デバッグ端末(DebugDeviceConfig.isDebugDevice)では本番広告を消費せず、
     /// テスト広告(DebugTestAdViewController)を表示する。5秒見てから閉じると成功、途中で閉じると dismissed。
-    func show(completion: @escaping (RewardAdResult) -> Void) {
+    func show(onShowStart: (() -> Void)? = nil, completion: @escaping (RewardAdResult) -> Void) {
         if DebugDeviceConfig.isDebugDevice {
+            onShowStart?()
             showDebugTestAd(completion: completion)
             return
         }
@@ -274,6 +279,7 @@ final class RewardedAdController: NSObject {
         // (待機中コールバックが上書きされたり、二重に消化されたりする)。JS 側は文脈が合わない
         // 結果を無視するので、打ち切りの通知を返しても害はない。
         completePending(.dismissed)
+        self.onShowStart = onShowStart
         guard let vc = UIApplication.shared.hhTopViewController else {
             completion(.unavailable)
             return
@@ -305,6 +311,7 @@ final class RewardedAdController: NSObject {
     private func completePending(_ result: RewardAdResult) {
         guard let cb = pendingCompletion else { return }
         pendingCompletion = nil
+        onShowStart = nil
         pendingRequestID = nil
         pendingRequestDeadline = nil
         cb(result)
@@ -348,6 +355,9 @@ final class RewardedAdController: NSObject {
         showingGeneration = adGeneration
         showStartedAt = Date()
         pendingRewardGranted = false
+        let started = onShowStart
+        onShowStart = nil
+        started?()
         UserDefaults.standard.set("unknown", forKey: Self.showingNetworkKey)
         ad.showAd(viewController: vc, placementName: nil)
     }
