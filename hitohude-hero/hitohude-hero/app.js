@@ -142,36 +142,51 @@ const devAds = () => !!window.__hhDebugDevice__ || FAKE_ADS;
 function adLeft() { if (devAds()) return AD_LIMIT; const r = meta.rewardAd; return (!r || r.date !== jstDay()) ? AD_LIMIT : Math.max(0, AD_LIMIT - r.count); }
 function adConsume() { const d = jstDay(), r = meta.rewardAd; meta.rewardAd = { date: d, count: (r && r.date === d ? r.count : 0) + 1 }; saveMeta(); }
 function adsSupported() { return FAKE_ADS || !!(NATIVE && NATIVE.rewardAd); }
-const ad = { pending: null, askedAt: 0, fail: null };
+// showing: 広告の表示が始まった(ネイティブの __onRewardAdShowing__)。ここから先は再生時間なので見張りで打ち切らない。
+// late: 見張りで打ち切った依頼。打ち切った後に届いた視聴完了も受け付ける(実際に最後まで見ているため)。
+// (深海戦航で、見張りが再生時間まで数えて報酬が一度も付かない不具合が実際に起きたため)
+const ad = { pending: null, askedAt: 0, fail: null, showing: false, late: null };
 function requestAd(context) {
   if (ad.pending || adLeft() <= 0) return;
-  ad.pending = context; ad.fail = null; ad.askedAt = Date.now(); refresh();
+  ad.pending = context; ad.fail = null; ad.askedAt = Date.now(); ad.showing = false; ad.late = null; refresh();
   if (FAKE_ADS) { // ブラウザ: 広告が音を奪った状態をまねる(音を止めて、3秒後に閉じる)
     if (AC) AC.suspend().catch(() => { });
     setTimeout(() => window.__onRewardAdResult__(context, 'rewarded'), 3000); return;
   }
   post('rewardAd', { action: 'show', context });
 }
+window.__onRewardAdShowing__ = (context) => { if (ad.pending === context) ad.showing = true; };
 window.__onRewardAdResult__ = (context, result) => {
   wakeAudio(); // 広告のあとに音が止まったままにならないように
-  if (ad.pending !== context) return; // 別の画面へ移ったあとに届いた結果は使わない
-  ad.pending = null; ad.askedAt = 0;
   const r = result === true ? 'rewarded' : result === false ? 'unavailable' : String(result || 'unavailable');
+  if (ad.pending !== context) {
+    const late = r === 'rewarded' && !ad.pending && ad.late === context;
+    if (!late) { // 別の画面へ移ったあとに届いた結果は使わない
+      if (r === 'rewarded') track('reward_lost', { context, reason: 'not_pending' });
+      return;
+    }
+    ad.fail = null;
+  }
+  ad.pending = null; ad.askedAt = 0; ad.showing = false; ad.late = null;
   track('reward_ad_result', { context, result: r });
   if (r !== 'rewarded') { ad.fail = r; refresh(); return; }
   lastRewardAt = Date.now(); // 直後に区切りの広告を重ねない
   adConsume();
+  let granted = false;
   if (context === 'revive') {
     if (S.mode === 'stage' && HH.revive(S)) {
+      granted = true;
       saveRun(); closeOverlay();
       eachCell((x, y) => { const t = S.grid[y][x]; if (t) t._born = performance.now(); });
       sfx.level(); buzz('success'); fx.flash = { c: '255,226,122', a: 0.45 };
       banner('復活！', 'HP全回復'); fx.hint = ''; infoDirty = true;
     } else refresh();
   }
+  // 計測: 視聴完了で報酬を渡せたか。ネイティブの reward_ad_completed と突き合わせて検知する。
+  track(granted ? 'reward_granted' : 'reward_lost', granted ? { context } : { context, reason: 'screen_changed' });
 };
 setInterval(() => { // ネイティブから結果が返らないまま固まったときの保険
-  if (ad.pending && Date.now() - ad.askedAt > AD_WATCHDOG_MS) { ad.pending = null; ad.fail = 'timeout'; refresh(); }
+  if (ad.pending && !ad.showing && Date.now() - ad.askedAt > AD_WATCHDOG_MS) { ad.late = ad.pending; ad.pending = null; ad.fail = 'timeout'; refresh(); }
 }, 5000);
 // ---- 区切りの広告(インタースティシャル)の基準 ----
 // ・前回の区切りの広告から、ステージを5回クリアしたら出す(ステージ番号には結び付けない。やり直しのクリアも数える)。

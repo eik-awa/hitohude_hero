@@ -193,7 +193,14 @@ struct GameWebView: UIViewRepresentable {
                 guard let context = body["context"] as? String, allowed.contains(context) else { return }
                 let webView = message.webView
                 DispatchQueue.main.async {
-                    RewardedAdController.shared.show { result in
+                    RewardedAdController.shared.show(onShowStart: {
+                        // 広告の表示が始まった合図。JS 側はここから先の「結果待ちの見張り」を止める。
+                        let js = "window.__onRewardAdShowing__ && window.__onRewardAdShowing__('\(context)')"
+                        webView?.evaluateJavaScript(js, completionHandler: nil)
+                    }) { result in
+                        // 広告SDKが視聴完了を返した回数。ゲーム側の reward_granted と突き合わせ、
+                        // 視聴完了したのに報酬が渡っていないことをレポートで検知する。
+                        if result == .rewarded { AppAnalytics.log("reward_ad_completed", parameters: ["context": context]) }
                         // 結果は "rewarded" | "dismissed" | "nofill" | "nonetwork" | "unavailable" | "timeout"
                         let js = "window.__onRewardAdResult__ && window.__onRewardAdResult__('\(context)', '\(result.rawValue)')"
                         webView?.evaluateJavaScript(js, completionHandler: nil)
@@ -252,6 +259,8 @@ struct GameWebView: UIViewRepresentable {
                                                        "enemy_id": str("enemyId"), "boss": flag("boss")])
             case "reward_ad_result":
                 AppAnalytics.log("reward_ad_result", parameters: ["context": str("context"), "result": str("result")])
+            case "reward_granted", "reward_lost": // 視聴完了した広告の報酬を渡せたか(reward_ad_completed と突き合わせる)
+                AppAnalytics.log(event, parameters: ["context": str("context"), "reason": str("reason")])
             case "interstitial_result":
                 AppAnalytics.log("interstitial_result", parameters: ["clears": body["clears"] as? Int ?? 0, "shown": (body["shown"] as? Bool ?? false) ? 1 : 0])
             case "milestone": // 節目に初めて届いたとき(1台につき1回)。イベント数 = 届いた人数として見る(例: hitohude_normal_100)
