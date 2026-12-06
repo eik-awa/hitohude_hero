@@ -230,7 +230,7 @@ struct GameWebView: UIViewRepresentable {
         }
 
         /// 進行度を Firebase Analytics に記録する。GA4 のカスタムディメンションに使う値は String で送る
-        /// (Int のままだと探索レポートで (not set) になる)。階の数字は0埋めして番号順に並ぶようにする。
+        /// (Int のままだと探索レポートで (not set) になる)。ステージの数字は0埋めして番号順に並ぶようにする。
         private func logProgress(event: String, body: [String: Any]) {
             func num(_ key: String, _ width: Int = 2) -> String { String(format: "%0\(width)ld", (body[key] as? Int) ?? 0) }
             func str(_ key: String) -> String { (body[key] as? String) ?? "" }
@@ -240,21 +240,28 @@ struct GameWebView: UIViewRepresentable {
                 AppAnalytics.log(event, parameters: ["lesson": str("lesson")])
             case "tutorial_complete":
                 AppAnalytics.log("tutorial_complete")
-            case "run_start":
-                AppAnalytics.log("run_start", parameters: ["clears": num("clears")])
-            case "floor_clear":
-                AppAnalytics.log("floor_clear", parameters: ["floor": num("floor", 3)])
+            case "stage_start", "endless_skip":
+                AppAnalytics.log(event, parameters: ["stage": num("stage", 4), "diff": str("diff")])
+            case "stage_clear":
+                AppAnalytics.log("stage_clear", parameters: ["stage": num("stage", 4), "diff": str("diff"),
+                                                              "turns": num("turns"), "stars": num("stars", 1)])
+            case "endless_clear":
+                AppAnalytics.log("endless_clear", parameters: ["stage": num("stage", 4), "diff": str("diff"), "turns": num("turns")])
             case "death":
-                AppAnalytics.log("death", parameters: ["floor": num("floor", 3), "enemy_id": str("enemyId"), "boss": flag("boss")])
-            case "game_clear":
-                AppAnalytics.log("game_clear", parameters: ["clears": num("clears")])
+                AppAnalytics.log("death", parameters: ["stage": num("stage", 4), "diff": str("diff"), "turn": num("turn"),
+                                                       "enemy_id": str("enemyId"), "boss": flag("boss")])
             case "reward_ad_result":
                 AppAnalytics.log("reward_ad_result", parameters: ["context": str("context"), "result": str("result")])
             case "interstitial_result":
-                AppAnalytics.log("interstitial_result", parameters: ["floor": body["floor"] as? Int ?? 0, "shown": (body["shown"] as? Bool ?? false) ? 1 : 0])
+                AppAnalytics.log("interstitial_result", parameters: ["clears": body["clears"] as? Int ?? 0, "shown": (body["shown"] as? Bool ?? false) ? 1 : 0])
+            case "milestone": // 節目に初めて届いたとき(1台につき1回)。イベント数 = 届いた人数として見る(例: hitohude_normal_100)
+                let name = str("name")
+                if name.range(of: "^(normal|hard)_[0-9]+$", options: .regularExpression) != nil { AppAnalytics.log(name) }
+            case "other_app_open": // 設定の「ほかのアプリ」から App Store を開いた(app: どのアプリか / from: どこから)
+                AppAnalytics.log("other_app_open", parameters: ["app": str("app"), "from": str("from")])
             case "user_props":
-                if let best = body["bestFloor"] as? Int { AppAnalytics.setUserProperty(String(format: "%03ld", best), forName: "best_floor") }
-                if let clears = body["clears"] as? Int { AppAnalytics.setUserProperty(String(clears), forName: "game_clears") }
+                if let n = body["stars"] as? Int { AppAnalytics.setUserProperty(String(format: "%03ld", n), forName: "stars_normal") }
+                if let n = body["starsHard"] as? Int { AppAnalytics.setUserProperty(String(format: "%03ld", n), forName: "stars_hard") }
             default:
                 break
             }
