@@ -60,6 +60,9 @@ struct hitohude_heroApp: App {
             Task {
                 // 初回起動直後は UI がまだ完全にアクティブでないことがあるため、少し待ってから提示する。
                 try? await Task.sleep(nanoseconds: 500_000_000)
+                // CMP が「非表示」で読み込みを終えたあとに同意画面が出ることがある。閉じるまで待ってから
+                // ATT を出し、計測の可否も利用者の選択が保存されたあとで判定する。
+                await ConsentManager.shared.waitUntilConsentUIClosed()
                 await ATTrackingManager.requestTrackingAuthorization()
                 // resolved=false はオフライン等で CMP が応答しなかった場合。同意前の収集を避けるため計測は有効にしない。
                 if resolved && ConsentManager.shared.canEnableAnalytics {
