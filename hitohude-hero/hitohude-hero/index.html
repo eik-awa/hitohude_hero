@@ -222,6 +222,21 @@ input[type=range]::-webkit-slider-runnable-track{height:10px;border-radius:2px;b
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:26px;border-radius:2px;background:var(--parch);border:2px solid var(--edge);box-shadow:inset 1px 1px 0 var(--parch-hi),inset -1px -2px 0 var(--parch-lo);margin-top:-10px}
 .title-art{height:120px;margin:-4px auto 0}
 .ver{font-size:11px;color:var(--ink3);margin-top:8px}
+/* 設定の「ほかのアプリ」 */
+.set .oa-lead{font-size:12px;color:var(--ink2);margin:0 0 8px;line-height:1.6}
+.oa{display:block;width:100%;text-align:left;margin:0 0 10px;padding:11px 12px;background:var(--win);border:2px solid var(--edge);box-shadow:inset 0 0 0 1px var(--frame);border-radius:3px;color:var(--ink);font:inherit}
+.oa .oa-head{display:flex;align-items:center;gap:10px}
+.oa .oa-head img{width:44px;height:44px;border-radius:9px;flex:none}
+.oa .oa-name{font-size:15px;color:var(--ink)}
+.oa .oa-genre{display:block;font-size:11.5px;color:var(--ink3)}
+.oa .oa-catch{font-size:13px;color:var(--gold);margin:9px 0 5px;line-height:1.5}
+.oa .oa-body{display:flex;gap:10px;align-items:flex-start}
+.oa .oa-body.wide{display:block}
+.oa .oa-points{flex:1;display:flex;flex-direction:column;gap:3px}
+.oa .oa-points span{font-size:12px;line-height:1.6;color:var(--ink2)}
+.oa .oa-shot{width:76px;border-radius:4px;flex:none;border:2px solid var(--frame)}
+.oa .oa-body.wide .oa-shot{display:block;width:100%;margin-top:8px}
+.oa .oa-go{margin-top:10px;text-align:center;font-size:13px;color:var(--gold);border:2px solid var(--amber-lo);border-radius:2px;padding:6px 0}
 #toast{position:fixed;left:50%;top:40%;transform:translateX(-50%);z-index:20;background:var(--win);border:2px solid var(--edge);box-shadow:inset 0 0 0 2px var(--amber);color:var(--gold);padding:9px 16px;border-radius:3px;font-size:14px;opacity:0;transition:opacity .25s;pointer-events:none;white-space:normal;max-width:calc(100vw - 32px);text-align:center;line-height:1.5}
 #toast.show{opacity:1}
 </style>
@@ -253,6 +268,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;heigh
 <script src="balance.js"></script>
 <script src="rules.js"></script>
 <script src="sprites.js"></script>
+<script src="other-apps.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

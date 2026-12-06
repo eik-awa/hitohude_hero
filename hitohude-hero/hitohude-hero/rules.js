@@ -130,7 +130,7 @@ const CHAPTERS = [
   { name: '岩の神殿', star: 'golem', boss: 'titan', enemies: { golem: 3, beetle: 2, ghost: 2, bat: 2, bomb: 1.5, slime: 2 }, hint: '一撃が重い。{盾}をためておこう' },
   { name: '呪いの祭壇', star: 'shaman', boss: 'priest', enemies: { shaman: 3, skel: 3, golem: 2, ghost: 2, bat: 2 }, hint: 'まじない師は回復役。真っ先に倒そう' },
   { name: '灼熱の底', star: 'fire', boss: 'ifrit', enemies: { fire: 4, bomb: 2, beetle: 2, shaman: 1.5, golem: 1.5, bat: 2 }, hint: '剣を灰にされる前に使い切ろう' },
-  { name: '竜の巣', star: 'drake', boss: 'dragon', enemies: { drake: 4, fire: 2, ghost: 2, golem: 2, shaman: 1.5, beetle: 1.5, bomb: 1.5 }, hint: '地下100階に魔竜が待つ' },
+  { name: '竜の巣', star: 'drake', boss: 'dragon', enemies: { drake: 4, fire: 2, ghost: 2, golem: 2, shaman: 1.5, beetle: 1.5, bomb: 1.5 }, hint: 'ステージ100に魔竜が待つ' },
 ];
 
 // ステージの既定ルール。レッスンはこれを部分的に上書きする。
@@ -797,7 +797,7 @@ const LESSONS = [
     legend: { A: { type: 'slime', hp: 3, atk: 1 }, B: { type: 'slime', hp: 3, atk: 1 } },
     guide: [[1, 4], [2, 3], [3, 3], [4, 2], [4, 1], [3, 0]],
     hints: ['剣を拾いながら、ななめに曲がって2体をつなごう'],
-    clear: '1本の線で2体倒すと<b>連撃</b>。2体目からは剣の威力が上がり、経験値にもボーナスがつきます。<br>ハートはHP回復、コインはお金（休憩所で使えます）。',
+    clear: '1本の線で2体倒すと<b>連撃</b>。2体目からは剣の威力が上がります。<br>ハートを拾うとHPが回復します（コインはレッスンだけのおまけ）。',
   },
   {
     id: 'l3', title: 'スライムの反撃', sub: '攻撃の合図・盾・削って倒す', enemyIntro: 'slime',
@@ -833,7 +833,7 @@ const LESSONS = [
     },
     guide: [[2, 4], [2, 3], [2, 2]],
     hints: ['バクダンまでなぞると、まわりの敵に×印が出るのを確かめてみよう'],
-    clear: 'バクダンの爆発で4体まとめて撃破！<br>冒険では<b>第4章（地下31階〜）</b>から現れます。',
+    clear: 'バクダンの爆発で4体まとめて撃破！<br>ステージでは<b>第4章（ステージ31〜）</b>から現れます。',
   },
   {
     id: 'l7', title: 'すり抜けるゴースト', sub: '先に1体倒してから触れる', enemyIntro: 'ghost',
@@ -849,7 +849,7 @@ const LESSONS = [
     legend: { G: { type: 'ghost', hp: 3, atk: 2, ghost: true }, A: { type: 'slime', hp: 2, atk: 1 } },
     guide: [[2, 4], [1, 3], [2, 3], [2, 2], [2, 1]],
     hints: ['スライムを倒すまでは、ゴーストに触れられない。まずスライムへ'],
-    clear: '連撃の勢いでゴーストを撃破！<br>冒険では<b>第6章（地下51階〜）</b>から現れます。',
+    clear: '連撃の勢いでゴーストを撃破！<br>ステージでは<b>第6章（ステージ51〜）</b>から現れます。',
   },
   {
     id: 'l8', title: '誰から倒す？', sub: '攻撃の順番を読む', enemyIntro: 'bat',
@@ -909,7 +909,7 @@ const LESSONS = [
     map: ['c s s s s h', 's g s s B s', 's s c s s g', 'h s s g s s', 's s c s s c', 'H s s h s s'],
     legend: { B: { type: 'general', boss: true, hp: 14, atk: 3, armor: 5, cdMax: 3 } },
     hints: ['剣を3本以上拾って、{剣}5以上でぶつかろう'],
-    clear: 'ボス撃破！ これでチュートリアルは完了です。<br>地下100階の<b>魔竜</b>をめざそう。',
+    clear: 'ボス撃破！ これでチュートリアルは完了です。<br>ステージ100の<b>魔竜</b>をめざそう。',
   },
 ];
 

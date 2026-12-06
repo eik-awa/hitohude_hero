@@ -122,6 +122,13 @@ function clearRun() { store.del('hh-run'); }
 const NATIVE = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.appReady) ? window.webkit.messageHandlers : null;
 function post(name, body) { try { if (NATIVE && NATIVE[name]) NATIVE[name].postMessage(body || {}); } catch (e) { } }
 function track(event, params) { post('progress', Object.assign({ event }, params || {})); }
+// 節目のイベント(1台につき1回。GA4 ではイベント数 = 届いた人数になる)
+// ・固定のステージ: 10,20,…,100(各章のボス)を初めてクリアしたとき(recordClear で送る)
+// ・エンドレス: 到達ステージが 200,300,…(100ごと)を初めて越えたとき。from < m <= to の節目をすべて送る
+function trackEndlessMilestones(d, from, to) {
+  for (let m = (Math.floor(Math.max(from, LAST_FLOOR) / 100) + 1) * 100; m <= to; m += 100) track('milestone', { name: d + '_' + m });
+}
+
 function buzz(s) { if (cfg.haptic && !demo.quiet) post('haptic', { s }); }
 let consentApplicable = false;
 window.__setConsentApplicable__ = v => { consentApplicable = !!v; if (overlayFn === showSettings) refresh(); };
@@ -1283,7 +1290,7 @@ function starNow() {
 function recordClear() {
   if (HH.isEndless(S.floor)) { // エンドレス: 星はなく、どこまで進んだかだけを残す
     const d = S.diff === 'hard' ? 'hard' : 'normal', best = meta.endless[d] || 0, no = S.floor;
-    meta.endless[d] = Math.max(best, no); meta.endlessWins[d] = (meta.endlessWins[d] || 0) + 1;
+    meta.endless[d] = Math.max(best, no); meta.endlessWins[d] = (meta.endlessWins[d] || 0) + 1; trackEndlessMilestones(d, best, no);
     if (S.result.stars === 3) meta.endlessStar3[d] = (meta.endlessStar3[d] || 0) + 1;
     meta.clearN = (meta.clearN || 0) + 1; meta.sinceAd = (meta.sinceAd || 0) + 1; saveMeta();
     track('endless_clear', { stage: no, diff: S.diff, turns: S.result.turns });
@@ -1298,6 +1305,7 @@ function recordClear() {
   if (!wasHard && hardOpen()) news.push('「むずかしい」が選べるようになった！');
   if (no === LAST_FLOOR && !old.stars) news.push('「果てなき深淵」が開いた！ステージ101から先は、どこまでも続く');
   track('stage_clear', { stage: no, diff: S.diff, turns: r.turns, stars: r.stars, best: rec.best });
+  if (!old.stars && no % 10 === 0) track('milestone', { name: (S.diff === 'hard' ? 'hard' : 'normal') + '_' + no });
   return { first: !old.stars, newBest: !old.best || r.turns < old.best, more: r.stars > (old.stars || 0), news };
 }
 
@@ -1598,6 +1606,20 @@ function showSettings() {
     '<div class="it"><span>プライバシーポリシー</span><button class="tog" data-act="privacy">開く</button></div>';
   if (consentApplicable) o += '<div class="it"><span>広告の同意設定を管理<small>パーソナライズ広告への同意</small></span><button class="tog" data-act="consent">開く</button></div>';
   if (NATIVE) o += '<div class="it"><span>レビューを書く<small>感想をお聞かせください</small></span><button class="tog" data-act="review">開く</button></div>';
+  // ほかのアプリ(同じ開発者のゲーム)。タップで App Store のページを開く
+  const apps = window.HH_OTHER_APPS || [];
+  if (apps.length) {
+    o += '<div class="sec">ほかのアプリ</div><p class="oa-lead">同じ開発者のゲームです。タップすると App Store が開きます。</p>';
+    for (const a of apps) {
+      const wide = a.shotShape === 'wide';
+      o += '<button class="oa" data-act="otherApp:' + a.slug + '" data-app="' + a.slug + '">' +
+        '<div class="oa-head"><img src="' + a.icon + '" alt=""><div><span class="oa-name">' + a.name + '</span><span class="oa-genre">' + a.genre + '</span></div></div>' +
+        '<div class="oa-catch">' + a.catch + '</div>' +
+        '<div class="oa-body' + (wide ? ' wide' : '') + '"><div class="oa-points">' + a.points.map(t => '<span>・' + t + '</span>').join('') + '</div>' +
+        '<img class="oa-shot" src="' + a.shot + '" alt=""></div>' +
+        '<div class="oa-go">App Store で見る</div></button>';
+    }
+  }
   o += '</div><p class="ver">ひとふで勇者 ver ' + (window.hhAppVersion || 'web') + '</p>';
   overlay(o, screen !== 'game', { head: '<h2>設定</h2>', foot: '<button class="btn" data-act="back">閉じる</button>', x: 'back' });
 }
@@ -1664,6 +1686,7 @@ $('overlay').addEventListener('click', e => {
     case 'skipStage': { // エンドレスで負けたとき: このステージを越えたことにして、次のステージへ(ステージ番号は戻らない)
       if (!HH.isEndless(S.floor) || S.phase !== 'dead') break;
       const no = S.floor, d = S.diff === 'hard' ? 'hard' : 'normal';
+      trackEndlessMilestones(d, meta.endless[d] || 0, no);
       meta.endless[d] = Math.max(meta.endless[d] || 0, no); saveMeta(); clearRun();
       track('endless_skip', { stage: no, diff: d });
       startStage(no + 1, d); break;
@@ -1686,6 +1709,13 @@ $('overlay').addEventListener('click', e => {
     case 'privacy': post('openURL', { url: 'https://eik-awa.github.io/privacy_policy/' }); if (!NATIVE) window.open('https://eik-awa.github.io/privacy_policy/', '_blank'); break;
     case 'consent': closeOverlay(); setTimeout(() => { post('privacy', { action: 'manageConsent' }); resumeGame(); }, 250); break;
     case 'review': post('requestReview', {}); break;
+    case 'otherApp': {
+      const app = (window.HH_OTHER_APPS || []).find(x => x.slug === v); if (!app) break;
+      const url = 'https://apps.apple.com/jp/app/id' + app.id;
+      track('other_app_open', { app: app.slug, from: 'settings' });
+      post('openURL', { url }); if (!NATIVE) window.open(url, '_blank');
+      break;
+    }
   }
 });
 $('overlay').addEventListener('input', e => {

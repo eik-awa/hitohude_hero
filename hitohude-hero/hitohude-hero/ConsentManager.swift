@@ -39,13 +39,29 @@ final class ConsentManager: NSObject, ChoiceCmpDelegate, CCPADelegate {
     /// 表示中はタイムアウトをスキップし、ユーザーが選択を終えるまで待つ。
     private var consentUIVisible = false
 
-    /// GDPR が適用される場合、TCF Purpose 1(端末への情報保存・アクセス)への同意が
-    /// 実際に得られているか。GDPR 非適用地域や、IAB ベンダー同意が一度も届いていない
-    /// (=GDPR 対象外と判断された)場合は true のままにしておく。
+    /// Firebase Analytics の収集を有効にしてよいか。保存済みの同意データから毎回判定する。
+    /// - GDPR 非適用: true
+    /// - GDPR 適用: TCF Purpose 1(端末への情報保存・アクセス)への同意が保存されているときだけ true
+    /// - 適用かどうかがまだ分からない・同意画面の表示中: false
+    /// 以前は初期値 true の保存プロパティで、CMP が「非表示」で読み込みを終えた直後(その後に同意画面が
+    /// 出る場合がある)に true のまま判定され、同意前に収集が始まっていた。
     /// Firebase Analytics は setAnalyticsCollectionEnabled を呼んだだけでは同意状態を
-    /// 見てくれない(TCF 文字列を自動で読む ironSource/LevelPlay とは違う)ため、
-    /// ここで明示的にオプトイン同意の有無を反映する。
-    private(set) var canEnableAnalytics = true
+    /// 見てくれない(TCF 文字列を自動で読む ironSource/LevelPlay とは違う)ため、ここで明示的に判定する。
+    var canEnableAnalytics: Bool {
+        let defaults = UserDefaults.standard
+        let gdprApplies = ChoiceCmp.shared.ping().gdprApplies
+            ?? (defaults.object(forKey: "IABTCF_gdprApplies") as? Int).map { $0 == 1 }
+        guard let gdprApplies else { return false }
+        if !gdprApplies { return true }
+        if consentUIVisible { return false }
+        return defaults.string(forKey: "IABTCF_PurposeConsents")?.first == "1"
+    }
+
+    /// 同意画面が閉じるまで待つ。ATT の許可ダイアログを同意画面に重ねて出さないために使う。
+    @MainActor
+    func waitUntilConsentUIClosed() async {
+        while consentUIVisible { try? await Task.sleep(nanoseconds: 300_000_000) }
+    }
 
     private override init() {
         super.init()
@@ -155,6 +171,11 @@ final class ConsentManager: NSObject, ChoiceCmpDelegate, CCPADelegate {
             // 米国ユーザーが CCPA opt-out を選択し didReceiveUSRegulationsConsent が呼ばれてから
             // cmpUIStatusChanged(.dismissed) で finishOnce するため、setCCPA が必ず先に完了する。
             consentUIVisible = true
+        } else if info.gdprApplies == true && UserDefaults.standard.string(forKey: "IABTCF_TCString") == nil {
+            // GDPR の対象でまだ回答が保存されていないのに「非表示」と返ってきた。この直後に同意画面が
+            // 出るので、ここでは完了にせず cmpUIStatusChanged(.dismissed) を待つ。画面が出ないまま
+            // だった場合は requestConsentIfNeeded の8秒のタイムアウトで先へ進む。
+            print("[Consent] GDPR applies and no stored consent — waiting for the consent UI")
         } else {
             finishOnce(resolved: true)
         }
@@ -164,7 +185,6 @@ final class ConsentManager: NSObject, ChoiceCmpDelegate, CCPADelegate {
         print("[Consent] IAB vendor consent updated=\(updated)")
         guard gdprData.gdprApplies ?? false else { return }
         let purpose1Granted = gdprData.purpose.consents["1"] ?? false
-        canEnableAnalytics = purpose1Granted
         print("[Consent] GDPR applies — purpose1(device storage/access) granted=\(purpose1Granted)")
         // 設定画面から同意をやり直した場合など、初回起動後の変更もその場で即座に反映する。
         // setAnalyticsCollectionEnabled は同意状態を自動で見てくれないため、明示的に呼ぶ必要がある。
@@ -200,6 +220,8 @@ final class ConsentManager: NSObject, ChoiceCmpDelegate, CCPADelegate {
 
     func cmpUIStatusChanged(info: DisplayInfo) {
         print("[Consent] UI status changed: displayStatus=\(info.displayStatus.rawValue)")
+        // cmpDidLoad が「非表示」を返したあとに同意画面が出ることがあるため、ここでも表示中かを追う。
+        consentUIVisible = info.displayStatus == .visible
         if info.displayStatus == .dismissed || info.displayStatus == .hidden {
             finishOnce(resolved: true)
         }

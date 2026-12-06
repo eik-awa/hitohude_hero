@@ -24,18 +24,39 @@ enum AppAnalytics {
 
     static var isAvailable: Bool { FirebaseApp.app() != nil }
 
+    /// このアプリのイベント名の前置き。Firebase のプロジェクトを他のアプリと共有しているので、
+    /// GA4 の一覧で見分けられるようにすべてのイベントに付ける(例: hitohude_stage_clear)。
+    /// 広告収益の集計に使う標準イベント(ad_impression)だけは名前を変えない。
+    static let eventPrefix = "hitohude_"
+
     static func log(_ name: String, parameters: [String: Any]? = nil) {
         guard isAvailable else { return }
-        Analytics.logEvent(name, parameters: parameters)
+        let full = (name == AnalyticsEventAdImpression || name.hasPrefix(eventPrefix)) ? name : eventPrefix + name
+        Analytics.logEvent(full, parameters: parameters)
     }
+
+    // 収集が止まっている間に setUserProperty しても Firebase は捨ててしまう(ゲーム側は起動直後、
+    // 同意の確認が済む前に送ってくる)。最新の値を覚えておき、収集を有効にした時点で設定し直す。
+    private static let lock = NSLock()
+    private static var collectionEnabled = false
+    private static var userProperties: [String: String?] = [:]
 
     static func setUserProperty(_ value: String?, forName name: String) {
         guard isAvailable else { return }
-        Analytics.setUserProperty(value, forName: name)
+        lock.lock()
+        userProperties[name] = value
+        let enabled = collectionEnabled
+        lock.unlock()
+        if enabled { Analytics.setUserProperty(value, forName: name) }
     }
 
     static func setCollectionEnabled(_ enabled: Bool) {
         guard isAvailable else { return }
         Analytics.setAnalyticsCollectionEnabled(enabled)
+        lock.lock()
+        collectionEnabled = enabled
+        let pending = enabled ? userProperties : [:]
+        lock.unlock()
+        for (name, value) in pending { Analytics.setUserProperty(value, forName: name) }
     }
 }
