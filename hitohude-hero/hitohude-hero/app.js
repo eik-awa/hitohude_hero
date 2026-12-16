@@ -88,6 +88,8 @@ function loadMeta() {
   if (!m.endlessStar3 || typeof m.endlessStar3 !== 'object') m.endlessStar3 = {}; // エンドレスで星3を取った回数
   for (const d of ['normal', 'hard']) { m.endless[d] = Math.max(0, m.endless[d] | 0); m.endlessWins[d] = Math.max(0, m.endlessWins[d] | 0); m.endlessStar3[d] = Math.max(0, m.endlessStar3[d] | 0); }
   for (const k of ['best', 'clears', 'hardOpen', 'bestHard', 'clearsHard', 'stars', 'bestTurns']) delete m[k]; // 冒険モードのころの記録は使わない
+  if (!m.failed || typeof m.failed !== 'object') m.failed = {}; // 計測用: クリアする前に一度でも倒れたステージ。failed[難しさ][ステージ番号] = 1
+  for (const d of ['normal', 'hard']) if (!m.failed[d] || typeof m.failed[d] !== 'object') m.failed[d] = {};
   m.lessons = (m.lessons || []).filter(id => HH.LESSONS.some(l => l.id === id));
   return m;
 }
@@ -128,6 +130,16 @@ function track(event, params) { post('progress', Object.assign({ event }, params
 function trackEndlessMilestones(d, from, to) {
   for (let m = (Math.floor(Math.max(from, LAST_FLOOR) / 100) + 1) * 100; m <= to; m += 100) track('milestone', { name: d + '_' + m });
 }
+// まだクリアしていない固定のステージで、初めて倒れたとき(1台につき、難しさとステージごとに1回)。
+// 名前に入れて送るのは、Firebase の「イベント」の一覧だけで、どこで詰まるかを数えられるようにするため。
+// ・「ふつう」の1〜30: ステージごと(first_fail_normal_s07)
+// ・それより先と「むずかしい」: 章ごと(first_fail_normal_c04)。イベントの種類を増やしすぎないため。章の中の別のステージで倒れれば、また数える
+function trackFirstFail() {
+  const no = S.floor, d = S.diff === 'hard' ? 'hard' : 'normal', p2 = n => String(n).padStart(2, '0');
+  if (HH.isEndless(no) || meta.failed[d][no] || (prog(d)[no] && prog(d)[no].stars)) return;
+  meta.failed[d][no] = 1; saveMeta();
+  track('first_fail', { name: d + (d === 'normal' && no <= 30 ? '_s' + p2(no) : '_c' + p2(HH.chapterOf(no) + 1)) });
+}
 
 function buzz(s) { if (cfg.haptic && !demo.quiet) post('haptic', { s }); }
 let consentApplicable = false;
@@ -149,6 +161,7 @@ const ad = { pending: null, askedAt: 0, fail: null, showing: false, late: null }
 function requestAd(context) {
   if (ad.pending || adLeft() <= 0) return;
   ad.pending = context; ad.fail = null; ad.askedAt = Date.now(); ad.showing = false; ad.late = null; refresh();
+  track('reward_tap', { context });
   if (FAKE_ADS) { // ブラウザ: 広告が音を奪った状態をまねる(音を止めて、3秒後に閉じる)
     if (AC) AC.suspend().catch(() => { });
     setTimeout(() => window.__onRewardAdResult__(context, 'rewarded'), 3000); return;
@@ -596,6 +609,8 @@ function afterTurn() {
   saveRun();
   if (S.phase === 'dead') {
     track('death', { stage: S.floor, diff: S.diff, turn: S.turn, enemyId: S.killedBy || '', boss: HH.isBossFloor(S.floor) });
+    trackFirstFail();
+    if (canReviveByAd()) track('reward_offer', { context: 'revive' }); // 復活の動画のボタンを出した回数(倒れた1回につき1回。画面の描き直しでは数えない)
     show(showDead);
   } else { if (!S.stairs) fx.hint = ''; infoDirty = true; checkNewEnemies(); }
 }
@@ -1589,8 +1604,9 @@ function showStageClear() {
     : '<div class="btns2"><button class="btn' + (next ? ' ghost' : ' main') + '" data-act="again">もう一度</button><button class="btn ghost" data-act="stages">ステージ選択</button></div>';
   overlay(o, false, { head, foot });
 }
+const canReviveByAd = () => adsSupported() && !S.reviveUsed && adLeft() > 0;
 function showDead() {
-  const can = adsSupported() && !S.reviveUsed && adLeft() > 0;
+  const can = canReviveByAd();
   let foot = can ? adButton('revive', '広告を見て、その場で復活', 'HP全回復・ターンはそのまま数える（1回の挑戦で1度まで）') : '';
   const endless = HH.isEndless(S.floor), dis = ad.pending ? ' disabled' : '';
   if (endless) foot += '<button class="btn main" data-act="skipStage"' + dis + '>次のステージへ<small>' + floorLabel(S.floor + 1) + '</small></button>' +
