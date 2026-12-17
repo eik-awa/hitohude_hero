@@ -266,6 +266,11 @@ struct GameWebView: UIViewRepresentable {
             case "milestone": // 節目に初めて届いたとき(1台につき1回)。イベント数 = 届いた人数として見る(例: hitohude_normal_100)
                 let name = str("name")
                 if name.range(of: "^(normal|hard)_[0-9]+$", options: .regularExpression) != nil { AppAnalytics.log(name) }
+            case "first_fail": // まだクリアしていないステージで初めて倒れた(例: hitohude_first_fail_normal_s07 / …_normal_c04 / …_hard_c01)
+                let name = str("name")
+                if name.range(of: "^(normal_s|normal_c|hard_c)[0-9]{2}$", options: .regularExpression) != nil { AppAnalytics.log("first_fail_" + name) }
+            case "reward_offer", "reward_tap": // 動画のボタンを出した / 押した。置き場所を名前に入れる(例: hitohude_reward_offer_revive)
+                if str("context") == "revive" { AppAnalytics.log(event + "_revive") }
             case "other_app_open": // 設定の「ほかのアプリ」から App Store を開いた(app: どのアプリか / from: どこから)
                 AppAnalytics.log("other_app_open", parameters: ["app": str("app"), "from": str("from")])
             case "user_props":
