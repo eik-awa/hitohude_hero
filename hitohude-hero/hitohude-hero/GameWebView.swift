@@ -189,7 +189,7 @@ struct GameWebView: UIViewRepresentable {
                 guard (body["action"] as? String) == "manageConsent" else { return }
                 DispatchQueue.main.async { ConsentManager.shared.reopenConsentUI() }
             case "rewardAd":
-                let allowed = DebugDeviceConfig.isDebugDevice ? ["revive", "blessing", "test"] : ["revive", "blessing"] // test は設定の音の確認(デバッグ端末だけ)
+                let allowed = DebugDeviceConfig.isDebugDevice ? ["revive", "blessing", "hint", "test"] : ["revive", "blessing", "hint"] // hint はメニューの「おすすめの一筆」。test は設定の音の確認(デバッグ端末だけ)
                 guard let context = body["context"] as? String, allowed.contains(context) else { return }
                 let webView = message.webView
                 DispatchQueue.main.async {
@@ -269,8 +269,9 @@ struct GameWebView: UIViewRepresentable {
             case "first_fail": // まだクリアしていないステージで初めて倒れた(例: hitohude_first_fail_normal_s07 / …_normal_c04 / …_hard_c01)
                 let name = str("name")
                 if name.range(of: "^(normal_s|normal_c|hard_c)[0-9]{2}$", options: .regularExpression) != nil { AppAnalytics.log("first_fail_" + name) }
-            case "reward_offer", "reward_tap": // 動画のボタンを出した / 押した。置き場所を名前に入れる(例: hitohude_reward_offer_revive)
-                if str("context") == "revive" { AppAnalytics.log(event + "_revive") }
+            case "reward_offer", "reward_tap": // 動画のボタンを出した / 押した。置き場所を名前に入れる(例: hitohude_reward_offer_revive / …_hint)
+                let place = str("context")
+                if place == "revive" || place == "hint" { AppAnalytics.log(event + "_" + place) }
             case "other_app_open": // 設定の「ほかのアプリ」から App Store を開いた(app: どのアプリか / from: どこから)
                 AppAnalytics.log("other_app_open", parameters: ["app": str("app"), "from": str("from")])
             case "user_props":
