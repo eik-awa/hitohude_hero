@@ -63,6 +63,8 @@ struct hitohude_heroApp: App {
                 // CMP が「非表示」で読み込みを終えたあとに同意画面が出ることがある。閉じるまで待ってから
                 // ATT を出し、計測の可否も利用者の選択が保存されたあとで判定する。
                 await ConsentManager.shared.waitUntilConsentUIClosed()
+                // まだ答えていない人には、何のための許可かを先に1画面で伝える。
+                await TrackingIntro.shared.presentIfNeeded()
                 await ATTrackingManager.requestTrackingAuthorization()
                 // resolved=false はオフライン等で CMP が応答しなかった場合。同意前の収集を避けるため計測は有効にしない。
                 if resolved && ConsentManager.shared.canEnableAnalytics {
