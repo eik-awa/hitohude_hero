@@ -186,6 +186,14 @@ window.__onRewardAdResult__ = (context, result) => {
   lastRewardAt = Date.now(); // 直後に区切りの広告を重ねない
   adConsume();
   let granted = false;
+  if (context === 'hint') {
+    if (S.mode === 'stage' && screen === 'game' && S.phase === 'play') {
+      granted = true;
+      hintWay = demoPick(); hintSig = hintKey();
+      resumeGame(); sfx.level(); buzz('light');
+      toast(hintWay.length ? '光る点線が、この手番のおすすめ。なぞるのは自分で' : 'この手番は、勇者をタップして力をためるのがおすすめ', 2600);
+    } else refresh();
+  }
   if (context === 'revive') {
     if (S.mode === 'stage' && HH.revive(S)) {
       granted = true;
@@ -933,6 +941,22 @@ function drawHero() {
   }
 }
 
+// ---- ヒント(動画): この手番のおすすめの一筆を点線で見せる。なぞっている間は隠し、手番が進んだら消す ----
+let hintWay = null, hintSig = '';
+const hintKey = () => S ? S.floor + ':' + S.turn + ':' + S.hero.x + ',' + S.hero.y + ':' + S.hero.hp : '';
+const canHintByAd = () => adsSupported() && adLeft() > 0 && S && S.mode === 'stage' && S.phase === 'play' && HH.hasMove(S);
+function drawHintWay() {
+  if (!hintWay || !hintWay.length) return;
+  if (hintSig !== hintKey() || S.phase !== 'play') { hintWay = null; return; }
+  if (dragging || busy) return;
+  const h = S.hero, pts = [C(h.x, h.y)].concat(hintWay.map(p => C(p[0], p[1])));
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.globalAlpha = 0.55 + 0.35 * Math.abs(Math.sin(now / 420)); // ゆっくり明滅させて、自分のなぞりと見分ける
+  ctx.setLineDash([s * 0.16, s * 0.14]); ctx.lineDashOffset = -now / 40;
+  for (const [w, c] of [[s * 0.16, 'rgba(10,10,18,.6)'], [s * 0.08, '#8fe9ff']]) { ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.stroke(); }
+  ctx.setLineDash([]); const [ex, ey] = pts[pts.length - 1]; ctx.fillStyle = '#8fe9ff'; ctx.beginPath(); ctx.arc(ex, ey, s * 0.09, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
 function drawPath() {
   if (!dragging || !path.length) return;
   const h = S.hero, pts = [C(h.x, h.y)].concat(path.map(p => C(p[0], p[1])));
@@ -977,7 +1001,7 @@ function drawFrame(t) {
   ctx.fillStyle = 'rgba(255,255,255,.035)';
   eachCell((x, y) => { if (!S.grid[y][x]) { rr(x * s + s * 0.04, y * s + s * 0.04, s * 0.92, s * 0.92, s * 0.06); ctx.fill(); } });
   eachCell((x, y) => { const tl = S.grid[y][x]; if (tl) drawTile(tl, x, y, th); });
-  drawTut(); drawPath(); drawHero();
+  drawTut(); drawHintWay(); drawPath(); drawHero();
   for (let i = fx.marks.length - 1; i >= 0; i--) {
     const m = fx.marks[i], p = (now - m.t0) / 170; if (p >= 1) { fx.marks.splice(i, 1); continue; }
     ctx.save(); ctx.translate(m.x, m.y); ctx.rotate(m.rot);
@@ -1621,6 +1645,7 @@ function showMenu() {
   let o = '<button class="btn main" data-act="resume">つづける</button>';
   if (S.mode === 'lesson') o += '<button class="btn" data-act="lessonStart:' + S.lessonId + '">やり直す</button><button class="btn" data-act="lessons">レッスン一覧</button>';
   else o += '<div class="btns2"><button class="btn" data-act="again">やり直す<small>同じ盤面のはじめから</small></button><button class="btn" data-act="stages">ステージ選択</button></div>';
+  if (canHintByAd()) o += adButton('hint', '広告を見て、おすすめの一筆を見る', 'この手番だけ・なぞるのは自分');
   o += '<div class="btns2"><button class="btn" data-act="help">遊び方</button><button class="btn" data-act="settings">設定</button></div>' +
     '<button class="btn ghost" data-act="toTitle">タイトルへ' + (S.mode === 'stage' ? '<small>このステージは途中から続けられます</small>' : '') + '</button>';
   overlay(o, false, { head: '<h2>メニュー</h2>', x: 'resume' });
@@ -1756,7 +1781,11 @@ $('overlay').addEventListener('input', e => {
   ac(); applyVolumes(); if (k === 'bgm') updateMusic();
 });
 $('overlay').addEventListener('change', e => { if (e.target.dataset && e.target.dataset.set === 'se') sfx.pick(3); });
-$('menuBtn').addEventListener('click', () => { ac(); if (busy || overlayOpen || screen !== 'game') return; sfx.ui(); show(showMenu); });
+$('menuBtn').addEventListener('click', () => {
+  ac(); if (busy || overlayOpen || screen !== 'game') return; sfx.ui();
+  if (canHintByAd()) track('reward_offer', { context: 'hint' }); // ヒントの動画のボタンを出した回数(メニューを開いた1回につき1回)
+  show(showMenu);
+});
 $('goalRetry').addEventListener('click', () => {
   ac(); if (busy || overlayOpen || screen !== 'game') return; sfx.ui();
   if (S.mode === 'lesson') startLesson(S.lessonId);
