@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A1C0FFEE0000000000000011 /* UnityMediationSDK in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0FFEE0000000000000021 /* UnityMediationSDK */; };
 		A1C0FFEE0000000000000012 /* UnityAdsAdapter in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0FFEE0000000000000022 /* UnityAdsAdapter */; };
+		4706EDB5D0200445FF954DE6 /* VungleAdapter in Frameworks */ = {isa = PBXBuildFile; productRef = F2D69C5FD151F3F5DF00E1AD /* VungleAdapter */; };
 		A1C0FFEE0000000000000013 /* FirebaseAnalytics in Frameworks */ = {isa = PBXBuildFile; productRef = A1C0FFEE0000000000000023 /* FirebaseAnalytics */; };
 		A1C0FFEE0000000000000042 /* InMobiCMP.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000041 /* InMobiCMP.xcframework */; };
 		A1C0FFEE0000000000000043 /* InMobiCMP.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000041 /* InMobiCMP.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -63,6 +64,7 @@
 				A1C0FFEE0000000000000013 /* FirebaseAnalytics in Frameworks */,
 				A1C0FFEE0000000000000011 /* UnityMediationSDK in Frameworks */,
 				A1C0FFEE0000000000000012 /* UnityAdsAdapter in Frameworks */,
+				4706EDB5D0200445FF954DE6 /* VungleAdapter in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -118,6 +120,7 @@
 				A1C0FFEE0000000000000021 /* UnityMediationSDK */,
 				A1C0FFEE0000000000000023 /* FirebaseAnalytics */,
 				A1C0FFEE0000000000000022 /* UnityAdsAdapter */,
+				F2D69C5FD151F3F5DF00E1AD /* VungleAdapter */,
 			);
 			productName = "hitohude-hero";
 			productReference = C2C2814F30ACA6630071E028 /* hitohude-hero.app */;
@@ -151,6 +154,7 @@
 				A1C0FFEE0000000000000031 /* XCRemoteSwiftPackageReference "LevelPlay-Swift-Package" */,
 				A1C0FFEE0000000000000033 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
 				A1C0FFEE0000000000000032 /* XCRemoteSwiftPackageReference "LevelPlay-UnityAds-Adapter-Swift-Package" */,
+				83CEF0BAB58A2F573160C1B0 /* XCRemoteSwiftPackageReference "LevelPlay-Vungle-Adapter-Swift-Package" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = C2C2815030ACA6630071E028 /* Products */;
@@ -430,6 +434,14 @@
 				kind = branch;
 			};
 		};
+		83CEF0BAB58A2F573160C1B0 /* XCRemoteSwiftPackageReference "LevelPlay-Vungle-Adapter-Swift-Package" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ironsource-mobile/LevelPlay-Vungle-Adapter-Swift-Package";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
 		A1C0FFEE0000000000000033 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/firebase/firebase-ios-sdk";
@@ -450,6 +462,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A1C0FFEE0000000000000032 /* XCRemoteSwiftPackageReference "LevelPlay-UnityAds-Adapter-Swift-Package" */;
 			productName = UnityAdsAdapter;
+		};
+		F2D69C5FD151F3F5DF00E1AD /* VungleAdapter */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 83CEF0BAB58A2F573160C1B0 /* XCRemoteSwiftPackageReference "LevelPlay-Vungle-Adapter-Swift-Package" */;
+			productName = VungleAdapter;
 		};
 		A1C0FFEE0000000000000023 /* FirebaseAnalytics */ = {
 			isa = XCSwiftPackageProductDependency;
